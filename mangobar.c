@@ -256,6 +256,7 @@ typedef struct {
   ModuleStyle st_custom[MANGOBAR_MAX_CUSTOM];
   ModuleStyle st_overview, st_separator, st_tray, st_bar, st_bar_sel;
   int bar_top;
+  uint32_t bar_gap; // gap between the bar and its screen edge
   uint32_t bar_h;
   uint32_t bar_left, bar_right;
   char brightness_dev[64];
@@ -2476,6 +2477,11 @@ static void bar_destroy_surface(Bar *bar) {
   bar->active = false;
 }
 
+// Space the bar occupies on its screen edge, including the CSS gap.
+static uint32_t bar_edge_extent(const Bar *bar) {
+  return bar->rt->bar_h + bar->rt->bar_gap;
+}
+
 // Create the layer surface for a bar after its profile has been matched.
 static void bar_create_surface(Bar *bar) {
   const MangoConfig *cfg = &bar->profile->config;
@@ -2493,12 +2499,16 @@ static void bar_create_surface(Bar *bar) {
                                      &layer_surface_listener, bar);
   zwlr_layer_surface_v1_set_size(bar->layer_surface, 0,
                                  rt->bar_h + rt->bar_top);
-  zwlr_layer_surface_v1_set_anchor(bar->layer_surface,
-                                   ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
-                                       ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-                                       ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-  zwlr_layer_surface_v1_set_exclusive_zone(bar->layer_surface,
-                                           rt->bar_h + rt->bar_top);
+  zwlr_layer_surface_v1_set_anchor(
+      bar->layer_surface,
+      ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT |
+          (cfg->position_bottom ? ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
+                                : ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP));
+  uint32_t extent = bar_edge_extent(bar);
+  zwlr_layer_surface_v1_set_exclusive_zone(bar->layer_surface, extent);
+  if (cfg->position_bottom)
+    zwlr_layer_surface_v1_set_margin(bar->layer_surface, 0, 0,
+                                     (int32_t)rt->bar_gap, 0);
   wl_surface_commit(bar->wl_surface);
   bar->active = true;
 }
@@ -3132,6 +3142,8 @@ typedef struct {
   uint64_t outside_since; // time pointer left our surfaces; 0 = inside
   int lx, ly; // trigger position (output-local coords)
   int bar_h; // bar height (logical)
+  int bar_gap; // gap between the bar and its screen edge
+  bool bar_bottom; // bar is anchored to the bottom edge
   int out_w, out_h; // output size for bounds clamping
   MangobarTrayItem *item; // associated tray item
   struct wl_output *output;
@@ -3142,6 +3154,7 @@ typedef struct {
   uint32_t sub_buf_width, sub_buf_height, sub_stride, sub_bufsize;
   int sub_hover;
   int margin_left, margin_top; // main menu position in the output
+  int margin_bottom; // main menu bottom margin when the bar is bottom-anchored
   const MangobarMenuNode *sub_node;
   bool sub_open;
   bool sub_configured;
@@ -3641,25 +3654,32 @@ static void menu_layout_cb(void *data) {
   int rows = vis + (menu_in_submenu(popup.menu) ? 1 : 0);
   uint32_t h = (uint32_t)rows * item_h + MENU_PAD_V * 2;
 
-  // Menu hugs below the systray (no overlap), right-aligned to the click
+  // Menu hugs the bar: below a top bar, above a bottom bar.
   int ml = popup.lx - (int)w;
-  // Position below the systray with the desired gap.
   int mt = 10;
-  if (mt < 0)
-    mt = 0;
+  int mb = popup.bar_gap + popup.bar_h + 10;
   if (ml < 0)
     ml = 0;
   if (popup.out_w > 0 && ml + (int)w > popup.out_w)
     ml = popup.out_w - (int)w;
-  if (mt < 0)
-    mt = 0;
-  if (popup.out_h > 0 && mt + (int)h > popup.out_h)
-    mt = popup.out_h - (int)h;
-  zwlr_layer_surface_v1_set_margin(popup.layer_surface, mt, 0, 0, ml);
+  if (popup.bar_bottom) {
+    if (popup.out_h > 0 && mb + (int)h > popup.out_h)
+      mb = popup.out_h - (int)h;
+    if (mb < 0)
+      mb = 0;
+    zwlr_layer_surface_v1_set_margin(popup.layer_surface, 0, 0, mb, ml);
+  } else {
+    if (popup.out_h > 0 && mt + (int)h > popup.out_h)
+      mt = popup.out_h - (int)h;
+    if (mt < 0)
+      mt = 0;
+    zwlr_layer_surface_v1_set_margin(popup.layer_surface, mt, 0, 0, ml);
+  }
   zwlr_layer_surface_v1_set_size(popup.layer_surface, w, h);
   wl_surface_commit(popup.surface);
   popup.margin_left = ml;
   popup.margin_top = mt;
+  popup.margin_bottom = mb;
   IPC_LOG("[menu] layout bar_h=%d mt=%d ml=%d w=%u h=%u\n", popup.bar_h, mt,
           ml, w, h);
 }
@@ -3850,15 +3870,30 @@ static void submenu_open(const MangobarMenuNode *node) {
   int ml = popup.margin_left + (int)popup.width + 4;
   int mt = popup.margin_top + MENU_PAD_V +
            (popup.hover >= 0 ? popup.hover : 0) * popup.item_h;
+  int mb = 0;
+  if (popup.bar_bottom) {
+    int hover = popup.hover >= 0 ? popup.hover : 0;
+    mb = popup.margin_bottom + (int)popup.height - MENU_PAD_V -
+         (hover + 1) * popup.item_h;
+    if (mb < 0)
+      mb = 0;
+  }
   if (popup.out_w > 0 && ml + (int)w > popup.out_w) {
     ml = popup.margin_left - (int)w - 4;
     if (ml < 0)
       ml = 0;
   }
-  if (popup.out_h > 0 && mt + (int)h > popup.out_h) {
-    mt = popup.out_h - (int)h - 8;
-    if (mt < 0)
-      mt = 0;
+  if (popup.out_h > 0) {
+    if (popup.bar_bottom) {
+      if (mb + (int)h > popup.out_h)
+        mb = popup.out_h - (int)h;
+      if (mb < 0)
+        mb = 0;
+    } else if (mt + (int)h > popup.out_h) {
+      mt = popup.out_h - (int)h - 8;
+      if (mt < 0)
+        mt = 0;
+    }
   }
 
   popup.sub_node = node;
@@ -3870,10 +3905,17 @@ static void submenu_open(const MangobarMenuNode *node) {
       ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "mangobar-menu-sub");
   zwlr_layer_surface_v1_add_listener(popup.sub_layer_surface,
                                      &submenu_layer_listener, NULL);
-  zwlr_layer_surface_v1_set_anchor(
-      popup.sub_layer_surface,
-      ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
-  zwlr_layer_surface_v1_set_margin(popup.sub_layer_surface, mt, 0, 0, ml);
+  if (popup.bar_bottom) {
+    zwlr_layer_surface_v1_set_anchor(
+        popup.sub_layer_surface,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    zwlr_layer_surface_v1_set_margin(popup.sub_layer_surface, 0, 0, mb, ml);
+  } else {
+    zwlr_layer_surface_v1_set_anchor(
+        popup.sub_layer_surface,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    zwlr_layer_surface_v1_set_margin(popup.sub_layer_surface, mt, 0, 0, ml);
+  }
   zwlr_layer_surface_v1_set_size(popup.sub_layer_surface, w, h);
   zwlr_layer_surface_v1_set_exclusive_zone(popup.sub_layer_surface, 0);
   wl_surface_commit(popup.sub_surface);
@@ -3974,22 +4016,34 @@ static void menu_open(Bar *bar, MangobarTrayItem *item, double lx, double ly) {
       "mangobar-menu");
   zwlr_layer_surface_v1_add_listener(popup.layer_surface, &popup_layer_listener,
                                      NULL);
-  zwlr_layer_surface_v1_set_anchor(
-      popup.layer_surface, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
-                               ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
   // Record position / output size for layout clamping
   popup.lx = (int)lx;
   popup.ly = (int)ly;
   popup.bar_h = bar->height / (popup.scale > 0 ? popup.scale : 1);
+  popup.bar_bottom = bar->profile && bar->profile->config.position_bottom;
+  popup.bar_gap = bar->rt ? (int)bar->rt->bar_gap : 0;
   popup.out_w = bar->out_w;
   popup.out_h = bar->out_h;
   IPC_LOG("[menu] open bar_height=%u bar_h=%d lx=%d ly=%d out=%dx%d\n",
           bar->height, popup.bar_h, popup.lx, popup.ly, popup.out_w,
           popup.out_h);
-  // Initial position: below the systray, no overlap
-  int top = 10;
+  // Initial position: below a top bar, above a bottom bar. Anchoring to the
+  // correct edge here keeps the compositor from animating the menu across the
+  // screen when the layout pass runs.
   int left = popup.lx > 10 ? popup.lx - 10 : 0;
-  zwlr_layer_surface_v1_set_margin(popup.layer_surface, top, 0, 0, left);
+  if (popup.bar_bottom) {
+    int bottom = popup.bar_gap + popup.bar_h + 10;
+    zwlr_layer_surface_v1_set_anchor(
+        popup.layer_surface, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                 ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    zwlr_layer_surface_v1_set_margin(popup.layer_surface, 0, 0, bottom, left);
+    popup.margin_bottom = bottom;
+  } else {
+    zwlr_layer_surface_v1_set_anchor(
+        popup.layer_surface, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+                                 ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    zwlr_layer_surface_v1_set_margin(popup.layer_surface, 10, 0, 0, left);
+  }
   zwlr_layer_surface_v1_set_size(popup.layer_surface, 10, 10);
   zwlr_layer_surface_v1_set_exclusive_zone(popup.layer_surface, 0);
   wl_surface_commit(popup.surface);
@@ -5838,6 +5892,9 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   // Top margin comes from the #bar CSS margin.
   Style bar_s = style_resolve(&g_style_sheet, "bar", "");
   rt->bar_top = bar_s.margin_top_set ? bar_s.margin_top : 0;
+  rt->bar_gap = (uint32_t)(rt->bar_top > 0 ? rt->bar_top : 0);
+  if (profile->config.position_bottom)
+    rt->bar_top = 0; // content starts at the buffer top; gap is a layer margin
   rt->bar_left = bar_s.margin_left_set ? (uint32_t)bar_s.margin_left : 0;
   rt->bar_right = bar_s.margin_right_set ? (uint32_t)bar_s.margin_right : 0;
   rt->bar_h = (uint32_t)profile->config.bar_height;

@@ -127,7 +127,7 @@ fallback profile.
 
 Every profile is parsed independently and can set:
 
-* `height`, `layer`, `buffer-scale`
+* `height`, `layer`, `position`, `buffer-scale`
 * `modules-left`, `modules-center`, `modules-right`
 * module sections and their formats, alternates, actions and scroll
   settings
