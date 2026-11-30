@@ -33,7 +33,7 @@ jobs:
         with:
           repository: mangowm/mangowm.github.io
           path: website
-          token: ${{ secrets.WEBSITE_SYNC_TOKEN }}
+          token: ${{ secrets.MANGOBAR_WEBSITE_SYNC_TOKEN }}
           fetch-depth: 1
 
       - name: Sync docs
