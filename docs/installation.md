@@ -25,11 +25,12 @@ Libraries:
 ### Arch
 
 ```sh
-sudo pacman -S --needed meson ninja cjson wayland wayland-protocols \
-  fcft tllist pixman cairo pango libpulse systemd-libs gdk-pixbuf2 alsa-lib
+yay -S mangobar-git
 ```
 
 ### Debian / Ubuntu
+
+- Installation dependencies
 
 ```sh
 sudo apt install meson ninja-build libcjson-dev libwayland-dev \
@@ -38,7 +39,7 @@ sudo apt install meson ninja-build libcjson-dev libwayland-dev \
   libasound2-dev pkg-config
 ```
 
-## Build
+- Build from source code
 
 ```sh
 git clone https://github.com/mangowm/mangobar.git
