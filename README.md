@@ -8,19 +8,18 @@ The system tray (StatusNotifierItem / DBusMenu) is inspired by
 
 ## Documentation
 
-The full user documentation lives in the
-**[mangobar wiki](https://github.com/mangowm/mangobar/wiki)**:
+The full user documentation lives in the **https://mangowm.github.io/docs/bar**:
 
-- [Installation](https://github.com/mangowm/mangobar/wiki/Installation) —
+- [Installation](https://mangowm.github.io/docs/bar/installation) —
   dependencies, build, Nix, Home Manager
-- [Configuration](https://github.com/mangowm/mangobar/wiki/Configuration) —
+- [Configuration](https://mangowm.github.io/docs/bar/configuration) —
   bar options, module placement, `max-length`, scrolling, module actions
-- [Module pages](https://github.com/mangowm/mangobar/wiki/Module:-Tags) —
+- [Module pages](https://mangowm.github.io/docs/bar/tags) —
   one page per module (tags, window, cpu, memory, brightness, volume, clock,
   network, battery, tray, ...)
-- [Styling](https://github.com/mangowm/mangobar/wiki/Styling) —
+- [Styling](https://mangowm.github.io/docs/bar/styling) —
   CSS subset, `@define-color`, gradients and `mix()`
-- [Custom modules](https://github.com/mangowm/mangobar/wiki/Module:-Custom)
+- [Custom modules](https://mangowm.github.io/docs/bar/modules/custom)
 
 ## Install
 

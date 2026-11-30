@@ -1,0 +1,20 @@
+{
+	"title": "Modules",
+	"pages": [
+		"battery",
+		"brightness",
+		"clock",
+		"cpu",
+		"custom",
+		"hideclients",
+		"keyboard-layout",
+		"keymode",
+		"layout",
+		"memory",
+		"network",
+		"pulseaudio",
+		"tags",
+		"tray",
+		"window"
+	]
+}

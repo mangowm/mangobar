@@ -1,0 +1,13 @@
+{
+	"title": "git (latest)",
+	"description": "Latest development",
+	"root": true,
+	"pages": [
+		"index",
+		"installation",
+		"configuration",
+		"multi-monitor-configuration",
+		"styling",
+		"modules"
+	]
+}
