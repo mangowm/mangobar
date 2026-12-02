@@ -39,6 +39,22 @@ sudo apt install meson ninja-build libcjson-dev libwayland-dev \
   libasound2-dev pkg-config
 ```
 
+### Fedora
+
+The package is in the third-party **Terra repository**. First, add the Terra Repository.
+
+> **Warning:** Both commands require root privileges. Use `sudo` if needed.
+
+```bash
+dnf install --nogpgcheck --repofrompath 'terra,https://repos.fyralabs.com/terra$releasever' terra-release
+```
+
+Then, install the package:
+
+```bash
+dnf install mangobar
+```
+
 - Build from source code
 
 ```sh
