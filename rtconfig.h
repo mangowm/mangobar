@@ -88,6 +88,7 @@ typedef struct {
   int buffer_scale;
   int radius_default;
   int layer;
+  bool position_bottom; // anchor the bar to the bottom edge
   int max_title_len;
   int sys_interval;
   int cpu_interval; // seconds; 0 = use sys_interval

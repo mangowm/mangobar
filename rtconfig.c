@@ -756,6 +756,7 @@ static void defaults_into(MangoConfig *cfg) {
            "Maple Mono NF CN:style=Bold:size=24");
   cfg->radius_default = 4;
   cfg->layer = 2; // TOP
+  cfg->position_bottom = false;
   cfg->max_title_len = 50;
   cfg->sys_interval = 2;
   cfg->cpu_interval = 0; // fall back to sys_interval
@@ -921,6 +922,9 @@ static int parse_object_into(cJSON *root, MangoConfig *cfg) {
     else
       cfg->layer = 2;
   }
+  if ((v = cJSON_GetObjectItemCaseSensitive(root, "position")) &&
+      cJSON_IsString(v))
+    cfg->position_bottom = strcmp(v->valuestring, "bottom") == 0;
   // CSS style file (accepts "css" or "style")
   v = cJSON_GetObjectItemCaseSensitive(root, "css");
   if (!cJSON_IsString(v))
