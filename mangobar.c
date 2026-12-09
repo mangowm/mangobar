@@ -3235,19 +3235,93 @@ static MangobarTrayItem *find_tray_item(const char *id) {
   return NULL;
 }
 
+// Separator row height (configurable via CSS `menu { separator-height }`).
+static int menu_separator_height(void) {
+  return g_style_sheet.menu_separator_height_set
+             ? g_style_sheet.menu_separator_height
+             : 9;
+}
+
+// Height of a visible row (separator vs regular item).
+static int menu_row_height(const MangobarMenuNode *n) {
+  return menu_node_is_separator(n) ? menu_separator_height() : popup.item_h;
+}
+
+// Map a hover row index to its node (0 = back row when in a submenu).
+static const MangobarMenuNode *menu_hover_node(int row) {
+  if (row < 0)
+    return NULL;
+  if (menu_in_submenu(popup.menu)) {
+    if (row == 0)
+      return NULL;
+    return menu_visible_node(popup.menu, row - 1);
+  }
+  return menu_visible_node(popup.menu, row);
+}
+
+// Map a pointer y (menu surface coords) to a hover row, or -1.
+static int menu_hover_row(double y) {
+  double cy = y - MENU_PAD_V;
+  if (cy < 0)
+    return -1;
+  bool in_sub = menu_in_submenu(popup.menu);
+  if (in_sub) {
+    if (cy < popup.item_h)
+      return 0; // back row
+    cy -= popup.item_h;
+  }
+  int vis = menu_visible_count(popup.menu);
+  for (int i = 0; i < vis; i++) {
+    int h = menu_row_height(menu_visible_node(popup.menu, i));
+    if (cy < h)
+      return in_sub ? i + 1 : i;
+    cy -= h;
+  }
+  return -1;
+}
+
+// Top offset of a hover row within the menu content (for submenu anchoring).
+static int menu_hover_row_top(int row) {
+  if (row < 0)
+    return 0;
+  if (menu_in_submenu(popup.menu)) {
+    if (row == 0)
+      return 0;
+    int off = popup.item_h; // back row
+    for (int i = 0; i < row - 1; i++)
+      off += menu_row_height(menu_visible_node(popup.menu, i));
+    return off;
+  }
+  int off = 0;
+  for (int i = 0; i < row; i++)
+    off += menu_row_height(menu_visible_node(popup.menu, i));
+  return off;
+}
+
+// Map a pointer y (submenu surface coords) to a submenu row, or -1.
+static int submenu_hover_row(double y) {
+  double cy = y - MENU_PAD_V;
+  if (cy < 0)
+    return -1;
+  int vis = menu_node_visible_count(popup.sub_node);
+  for (int i = 0; i < vis; i++) {
+    int h = menu_row_height(menu_node_visible_node(popup.sub_node, i));
+    if (cy < h)
+      return i;
+    cy -= h;
+  }
+  return -1;
+}
+
 static void update_menu_hover(double y) {
-  int row = popup.item_h > 0 ? (int)(y / popup.item_h) : -1;
-  int rows = menu_visible_count(popup.menu) +
-             (menu_in_submenu(popup.menu) ? 1 : 0);
-  if (row >= rows)
-    row = -1;
+  int row = menu_hover_row(y);
   if (row != popup.hover) {
     popup.hover = row;
     popup.hover_ms = now_ms();
     if (row < 0) {
       submenu_close();
     } else {
-      const MangobarMenuNode *n = menu_visible_node(popup.menu, row);
+      const MangobarMenuNode *n = menu_hover_node(row);
       if (!n || n->child_count == 0)
         submenu_close();
     }
@@ -3259,10 +3333,7 @@ static void update_menu_hover(double y) {
 static void update_submenu_hover(double y) {
   if (!popup.sub_open || !popup.sub_node)
     return;
-  int row = popup.item_h > 0 ? (int)(y / popup.item_h) : -1;
-  int vis = menu_node_visible_count(popup.sub_node);
-  if (row >= vis)
-    row = -1;
+  int row = submenu_hover_row(y);
   if (row != popup.sub_hover) {
     popup.sub_hover = row;
     if (popup.sub_configured)
@@ -3275,7 +3346,7 @@ static void menu_hover_tick(void) {
   if (!popup.open || !popup_pointer || pointer_on_sub || popup.hover < 0 ||
       touch_state.active)
     return;
-  const MangobarMenuNode *n = menu_visible_node(popup.menu, popup.hover);
+  const MangobarMenuNode *n = menu_hover_node(popup.hover);
   if (popup.sub_open && popup.sub_node != n)
     submenu_close();
   if (!n || n->child_count == 0)
@@ -3288,8 +3359,8 @@ static void menu_hover_tick(void) {
 }
 
 static void menu_activate_row(int row) {
-  const MangobarMenuNode *n = menu_visible_node(popup.menu, row);
-  if (!n)
+  const MangobarMenuNode *n = menu_hover_node(row);
+  if (!n || menu_node_is_separator(n))
     return;
   if (n->child_count > 0) {
     submenu_open(n);
@@ -3303,7 +3374,7 @@ static void menu_activate_row(int row) {
 
 static void menu_activate_submenu_row(int row) {
   const MangobarMenuNode *n = menu_node_visible_node(popup.sub_node, row);
-  if (!n || !n->enabled)
+  if (!n || !n->enabled || menu_node_is_separator(n))
     return;
   menu_activate(popup.menu, n, (uint32_t)now_ms());
   menu_close();
@@ -3420,11 +3491,99 @@ static int menu_indicator_gap(const MangobarMenuNode *n) {
   return 0;
 }
 
+// Icon size / gap for menu items (configurable via CSS
+// `menu { icon-size, icon-gap }`).
+static int menu_icon_size(void) {
+  return g_style_sheet.menu_icon_size > 0 ? g_style_sheet.menu_icon_size : 16;
+}
+
+static int menu_icon_gap(void) {
+  return g_style_sheet.menu_icon_gap_set ? g_style_sheet.menu_icon_gap : 6;
+}
+
+// Whether a menu item has an icon (by name or inline PNG data).
+static bool menu_node_has_icon(const MangobarMenuNode *n) {
+  return n && ((n->icon_name && *n->icon_name) ||
+               (n->icon_data && n->icon_data_len > 0));
+}
+
+// Draw a menu item's icon (inline data first, else themed name), tinting
+// symbolic icons with the item's text color.
+static void menu_draw_icon(cairo_t *cr, const MangobarMenuNode *n, double x,
+                           double y, double fr, double fg, double fb) {
+  if (!n || !tray)
+    return;
+  pixman_image_t *img = NULL;
+  bool symbolic = false;
+  if (n->icon_data && n->icon_data_len > 0) {
+    img = tray_load_icon_data(n->icon_data, n->icon_data_len);
+  } else if (n->icon_name && *n->icon_name) {
+    size_t l = strlen(n->icon_name);
+    symbolic = l >= 9 && strcmp(n->icon_name + l - 9, "-symbolic") == 0;
+    img = tray_load_icon_named(tray, n->icon_name, NULL);
+  }
+  if (!img)
+    return;
+  int size = menu_icon_size();
+  if (size > popup.item_h - 4)
+    size = popup.item_h - 4;
+  if (size < 4) {
+    pixman_image_unref(img);
+    return;
+  }
+  int w = pixman_image_get_width(img);
+  int h = pixman_image_get_height(img);
+  if (w <= 0 || h <= 0) {
+    pixman_image_unref(img);
+    return;
+  }
+  pixman_image_t *draw = img;
+  if (symbolic) {
+    pixman_color_t fc = {(uint16_t)(fr * 65535.0), (uint16_t)(fg * 65535.0),
+                         (uint16_t)(fb * 65535.0), 0xFFFF};
+    pixman_image_t *solid = pixman_image_create_solid_fill(&fc);
+    pixman_image_t *tinted =
+        pixman_image_create_bits(PIXMAN_a8r8g8b8, w, h, NULL, w * 4);
+    if (tinted) {
+      pixman_image_composite32(PIXMAN_OP_SRC, solid, img, tinted, 0, 0, 0, 0,
+                               0, 0, w, h);
+      draw = tinted;
+    }
+    pixman_image_unref(solid);
+  }
+  cairo_surface_t *surf = cairo_image_surface_create_for_data(
+      (unsigned char *)pixman_image_get_data(draw), CAIRO_FORMAT_ARGB32, w, h,
+      pixman_image_get_stride(draw));
+  cairo_save(cr);
+  cairo_translate(cr, x, y + (popup.item_h - size) / 2.0);
+  cairo_scale(cr, (double)size / w, (double)size / h);
+  cairo_set_source_surface(cr, surf, 0, 0);
+  cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+  cairo_paint(cr);
+  cairo_restore(cr);
+  cairo_surface_destroy(surf);
+  if (draw != img)
+    pixman_image_unref(draw);
+  pixman_image_unref(img);
+}
+
 static void argb_to_rgb(uint32_t c, double *r, double *g, double *b) {
   // Colors are stored as 0xRRGGBBAA (see hex_to_pixman)
   *r = ((c >> 24) & 0xff) / 255.0;
   *g = ((c >> 16) & 0xff) / 255.0;
   *b = ((c >> 8) & 0xff) / 255.0;
+}
+
+// Separator line color, defaulting to the menu border color.
+static void menu_separator_color(double bd_r, double bd_g, double bd_b,
+                                 double *r, double *g, double *b) {
+  if (g_style_sheet.menu_separator_color_set) {
+    argb_to_rgb(g_style_sheet.menu_separator_color, r, g, b);
+    return;
+  }
+  *r = bd_r;
+  *g = bd_g;
+  *b = bd_b;
 }
 
 static void draw_menu_popup(void) {
@@ -3522,6 +3681,21 @@ static void draw_menu_popup(void) {
   for (int i = 0; i < vis; i++) {
     const MangobarMenuNode *n = menu_visible_node(popup.menu, i);
     int row = in_sub ? i + 1 : i;
+    if (menu_node_is_separator(n)) {
+      int sh = menu_separator_height();
+      if (sh > 0) {
+        double sr, sg, sb;
+        menu_separator_color(bd_r, bd_g, bd_b, &sr, &sg, &sb);
+        cairo_set_source_rgb(cr, sr, sg, sb);
+        cairo_set_line_width(cr, 1.0);
+        double ly = y + sh / 2.0;
+        cairo_move_to(cr, MENU_PAD_H, ly);
+        cairo_line_to(cr, popup.width - MENU_PAD_H, ly);
+        cairo_stroke(cr);
+      }
+      y += sh;
+      continue;
+    }
     bool hov = popup.hover == row;
     if (hov) {
       cairo_rounded_rect(cr, 1, y, popup.width - 2, popup.item_h, rad - 2);
@@ -3538,10 +3712,14 @@ static void draw_menu_popup(void) {
       lr = lg = lb = 0.5;
     }
     int ig = menu_indicator_gap(n);
-    double tx = MENU_PAD_H + ig;
+    bool has_icon = menu_node_has_icon(n);
+    double tx = MENU_PAD_H + ig +
+                (has_icon ? menu_icon_size() + menu_icon_gap() : 0);
     const char *glyph = menu_state_glyph(n);
     if (glyph)
       menu_draw_text(cr, glyph, MENU_PAD_H, y + 2, lr, lg, lb);
+    if (has_icon)
+      menu_draw_icon(cr, n, MENU_PAD_H + ig, y, lr, lg, lb);
     menu_draw_text(cr, label, tx, y + 2, lr, lg, lb);
     if (n->child_count > 0) {
       PangoLayout *l = pango_cairo_create_layout(cr);
@@ -3633,13 +3811,19 @@ static void menu_layout_cb(void *data) {
     if (n->label) {
       int tw = pango_text_width(n->label);
       int need = tw + menu_indicator_gap(n) + MENU_PAD_H * 2 +
+                 (menu_node_has_icon(n)
+                      ? menu_icon_size() + menu_icon_gap()
+                      : 0) +
                  (n->child_count > 0 ? 20 : 8);
       if (need > (int)w)
         w = (uint32_t)need;
     }
   }
-  int rows = vis + (menu_in_submenu(popup.menu) ? 1 : 0);
-  uint32_t h = (uint32_t)rows * item_h + MENU_PAD_V * 2;
+  uint32_t h = MENU_PAD_V * 2;
+  if (menu_in_submenu(popup.menu))
+    h += (uint32_t)item_h; // back row
+  for (int i = 0; i < vis; i++)
+    h += (uint32_t)menu_row_height(menu_visible_node(popup.menu, i));
 
   // Menu hugs below the systray (no overlap), right-aligned to the click
   int ml = popup.lx - (int)w;
@@ -3766,6 +3950,21 @@ static void draw_submenu(void) {
   double y = MENU_PAD_V;
   for (int i = 0; i < vis; i++) {
     const MangobarMenuNode *n = menu_node_visible_node(popup.sub_node, i);
+    if (menu_node_is_separator(n)) {
+      int sh = menu_separator_height();
+      if (sh > 0) {
+        double sr, sg, sb;
+        menu_separator_color(bd_r, bd_g, bd_b, &sr, &sg, &sb);
+        cairo_set_source_rgb(cr, sr, sg, sb);
+        cairo_set_line_width(cr, 1.0);
+        double ly = y + sh / 2.0;
+        cairo_move_to(cr, MENU_PAD_H, ly);
+        cairo_line_to(cr, popup.sub_width - MENU_PAD_H, ly);
+        cairo_stroke(cr);
+      }
+      y += sh;
+      continue;
+    }
     bool hov = popup.sub_hover == i;
     if (hov) {
       cairo_rounded_rect(cr, 1, y, popup.sub_width - 2, popup.item_h, rad - 2);
@@ -3782,10 +3981,14 @@ static void draw_submenu(void) {
       lr = lg = lb = 0.5;
     }
     int ig = menu_indicator_gap(n);
-    double tx = MENU_PAD_H + ig;
+    bool has_icon = menu_node_has_icon(n);
+    double tx = MENU_PAD_H + ig +
+                (has_icon ? menu_icon_size() + menu_icon_gap() : 0);
     const char *glyph = menu_state_glyph(n);
     if (glyph)
       menu_draw_text(cr, glyph, MENU_PAD_H, y + 2, lr, lg, lb);
+    if (has_icon)
+      menu_draw_icon(cr, n, MENU_PAD_H + ig, y, lr, lg, lb);
     menu_draw_text(cr, label, tx, y + 2, lr, lg, lb);
     y += popup.item_h;
   }
@@ -3840,16 +4043,20 @@ static void submenu_open(const MangobarMenuNode *node) {
     const MangobarMenuNode *n = menu_node_visible_node(node, i);
     if (n && n->label) {
       int tw = pango_text_width(n->label);
-      int need = tw + menu_indicator_gap(n) + MENU_PAD_H * 2 + 8;
+      int need = tw + menu_indicator_gap(n) + MENU_PAD_H * 2 + 8 +
+                 (menu_node_has_icon(n)
+                      ? menu_icon_size() + menu_icon_gap()
+                      : 0);
       if (need > (int)w)
         w = (uint32_t)need;
     }
   }
-  uint32_t h = (uint32_t)vis * popup.item_h + MENU_PAD_V * 2;
+  uint32_t h = MENU_PAD_V * 2;
+  for (int i = 0; i < vis; i++)
+    h += (uint32_t)menu_row_height(menu_node_visible_node(node, i));
 
   int ml = popup.margin_left + (int)popup.width + 4;
-  int mt = popup.margin_top + MENU_PAD_V +
-           (popup.hover >= 0 ? popup.hover : 0) * popup.item_h;
+  int mt = popup.margin_top + MENU_PAD_V + menu_hover_row_top(popup.hover);
   if (popup.out_w > 0 && ml + (int)w > popup.out_w) {
     ml = popup.margin_left - (int)w - 4;
     if (ml < 0)

@@ -148,6 +148,10 @@ menu {
     border-color: #ebdbb2;
     border-radius: 10px;
     font-size: 14px;
+    icon-size: 16px;
+    icon-gap: 6px;
+    separator-height: 9px;
+    separator-color: #ebdbb2;
 }
 menuitem {
     color: #ebdbb2;

@@ -21,6 +21,8 @@ static void free_node(MangobarMenuNode *n) {
   if (!n)
     return;
   free(n->label);
+  free(n->icon_name);
+  free(n->icon_data);
   free(n->type);
   free(n->toggle_type);
   for (int i = 0; i < n->child_count; i++)
@@ -53,6 +55,31 @@ void menu_destroy(MangobarMenu *m) {
 }
 
 // ---------- GetLayout parsing ----------
+// Strip DBusMenu mnemonic underscores: "__" -> "_", a single "_" is removed
+// (it marks the following access key, which we don't render).
+static char *strip_mnemonics(const char *label) {
+  if (!label)
+    return NULL;
+  size_t len = strlen(label);
+  char *out = malloc(len + 1);
+  if (!out)
+    return NULL;
+  size_t o = 0;
+  for (size_t i = 0; i < len; i++) {
+    if (label[i] == '_') {
+      if (label[i + 1] == '_') { // literal underscore
+        out[o++] = '_';
+        i++;
+      }
+      // else: mnemonic marker, skip it
+    } else {
+      out[o++] = label[i];
+    }
+  }
+  out[o] = '\0';
+  return out;
+}
+
 static int parse_node(sd_bus_message *msg, MangobarMenuNode **out) {
   MangobarMenuNode *n = calloc(1, sizeof(*n));
   if (!n)
@@ -90,7 +117,24 @@ static int parse_node(sd_bus_message *msg, MangobarMenuNode **out) {
       char *s = NULL;
       if (sd_bus_message_read(msg, "s", &s) >= 0 && s) {
         free(n->label);
-        n->label = strdup(s);
+        n->label = strip_mnemonics(s);
+      }
+    } else if (strcmp(key, "icon-name") == 0) {
+      char *s = NULL;
+      if (sd_bus_message_read(msg, "s", &s) >= 0 && s) {
+        free(n->icon_name);
+        n->icon_name = strdup(s);
+      }
+    } else if (strcmp(key, "icon-data") == 0) {
+      const void *d = NULL;
+      size_t len = 0;
+      if (sd_bus_message_read_array(msg, 'y', &d, &len) >= 0 && len > 0) {
+        free(n->icon_data);
+        n->icon_data = malloc(len);
+        if (n->icon_data) {
+          memcpy(n->icon_data, d, len);
+          n->icon_data_len = len;
+        }
       }
     } else if (strcmp(key, "type") == 0) {
       char *s = NULL;
@@ -207,13 +251,22 @@ bool menu_has_items(MangobarMenu *m) {
          menu_visible_count(m) > 0;
 }
 
+bool menu_node_is_separator(const MangobarMenuNode *node) {
+  return node && node->type && strcmp(node->type, "separator") == 0;
+}
+
+// A node is shown when visible and either a separator or has a label.
+static bool node_visible(const MangobarMenuNode *n) {
+  return n->visible && (menu_node_is_separator(n) || (n->label && *n->label));
+}
+
 int menu_visible_count(MangobarMenu *m) {
   if (!m || !m->current)
     return 0;
   int count = 0;
   for (int i = 0; i < m->current->child_count; i++) {
     const MangobarMenuNode *n = m->current->children[i];
-    if (n->visible && n->label && *n->label)
+    if (node_visible(n))
       count++;
   }
   return count;
@@ -225,7 +278,7 @@ const MangobarMenuNode *menu_visible_node(MangobarMenu *m, int idx) {
   int found = -1;
   for (int i = 0; i < m->current->child_count; i++) {
     const MangobarMenuNode *n = m->current->children[i];
-    if (n->visible && n->label && *n->label) {
+    if (node_visible(n)) {
       found++;
       if (found == idx)
         return n;
@@ -240,7 +293,7 @@ int menu_node_visible_count(const MangobarMenuNode *node) {
   int count = 0;
   for (int i = 0; i < node->child_count; i++) {
     const MangobarMenuNode *n = node->children[i];
-    if (n->visible && n->label && *n->label)
+    if (node_visible(n))
       count++;
   }
   return count;
@@ -253,7 +306,7 @@ const MangobarMenuNode *menu_node_visible_node(const MangobarMenuNode *node,
   int found = -1;
   for (int i = 0; i < node->child_count; i++) {
     const MangobarMenuNode *n = node->children[i];
-    if (n->visible && n->label && *n->label) {
+    if (node_visible(n)) {
       found++;
       if (found == idx)
         return n;
