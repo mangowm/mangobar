@@ -143,6 +143,8 @@ menu {
     border-color: #ebdbb2;
     border-radius: 10px;
     font-size: 14px;
+    icon-size: 16px;
+    icon-gap: 6px;
 }
 menuitem {
     color: #ebdbb2;

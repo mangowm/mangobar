@@ -407,8 +407,9 @@ static void find_icon_in_dir(const char *base, const char *name, int target,
           if (bonus > 0)
             score += bonus;
         }
-        // Penalize symbolic icons
-        if (strstr(stem, "-symbolic"))
+        // Prefer the exact requested name over its -symbolic/non-symbolic
+        // counterpart, so a symbolic request yields the symbolic icon.
+        if (strcmp(stem, variants[0]) != 0)
           score -= 200;
         IconCandidate *c = &cands[(*count)++];
         snprintf(c->path, sizeof(c->path), "%s", full);
@@ -1338,6 +1339,40 @@ int tray_item_icon_size(MangobarTrayItem *item) {
 }
 unsigned tray_item_icon_rev(MangobarTrayItem *item) {
   return item ? item->icon_rev : 0;
+}
+pixman_image_t *tray_load_icon_named(MangobarTray *tray, const char *name,
+                                     const char *icon_theme_path) {
+  char *path = find_icon(tray, name, icon_theme_path, DEFAULT_ICON_SIZE);
+  if (!path)
+    return NULL;
+  pixman_image_t *img = load_icon_from_file(path);
+  free(path);
+  return img;
+}
+pixman_image_t *tray_load_icon_data(const void *data, size_t len) {
+  if (!data || len == 0)
+    return NULL;
+  GdkPixbufLoader *loader = gdk_pixbuf_loader_new();
+  if (!loader)
+    return NULL;
+  GError *err = NULL;
+  if (!gdk_pixbuf_loader_write(loader, (const guchar *)data, (gsize)len, &err) ||
+      !gdk_pixbuf_loader_close(loader, &err)) {
+    if (err)
+      g_error_free(err);
+    g_object_unref(loader);
+    return NULL;
+  }
+  GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(loader);
+  if (!pb) {
+    g_object_unref(loader);
+    return NULL;
+  }
+  g_object_ref(pb);
+  g_object_unref(loader);
+  pixman_image_t *img = pixbuf_to_pixman(pb);
+  g_object_unref(pb);
+  return img;
 }
 void tray_remove_item(MangobarTray *tray, MangobarTrayItem *item) {
   if (!tray || !item)

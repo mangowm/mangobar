@@ -803,7 +803,12 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
       if (prop[0]) {
         if (is_menu_rule && strcmp(prop, "font-size") == 0)
           ss->menu_font_size = parse_int(vp);
-        else
+        else if (is_menu_rule && strcmp(prop, "icon-size") == 0)
+          ss->menu_icon_size = parse_int(vp);
+        else if (is_menu_rule && strcmp(prop, "icon-gap") == 0) {
+          ss->menu_icon_gap = parse_int(vp);
+          ss->menu_icon_gap_set = true;
+        } else
           apply_decl(ss, &decl, prop, vp);
       }
     }

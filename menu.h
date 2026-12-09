@@ -4,6 +4,7 @@
 #include "sd-bus.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct MangobarMenu MangobarMenu;
@@ -12,6 +13,9 @@ typedef struct MangobarMenuNode MangobarMenuNode;
 struct MangobarMenuNode {
   int id;
   char *label;
+  char *icon_name; // DBusMenu "icon-name" (NULL when absent)
+  char *icon_data; // DBusMenu "icon-data" (raw PNG), NULL when absent
+  size_t icon_data_len;
   char *type; // "item" "separator" "submenu" "toggle" "radio" ...
   char *toggle_type; // DBusMenu toggle-type: "checkmark" / "radio"
   bool enabled;

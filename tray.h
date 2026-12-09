@@ -3,6 +3,7 @@
 
 #include <pixman.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define MANGOBAR_TRAY_MAX_ITEMS 32
@@ -31,6 +32,13 @@ pixman_image_t *tray_item_icon(MangobarTrayItem *item);
 // Icon natural size
 int tray_item_icon_size(MangobarTrayItem *item);
 unsigned tray_item_icon_rev(MangobarTrayItem *item);
+// Resolve an icon name through the theme and load it as a premultiplied ARGB32
+// pixman image (caller must pixman_image_unref). NULL when not found.
+pixman_image_t *tray_load_icon_named(MangobarTray *tray, const char *name,
+                                     const char *icon_theme_path);
+// Decode raw PNG bytes in memory into a premultiplied ARGB32 pixman image
+// (caller must pixman_image_unref). NULL on error.
+pixman_image_t *tray_load_icon_data(const void *data, size_t len);
 // Remove a tray item (e.g. stale service)
 void tray_remove_item(MangobarTray *tray, MangobarTrayItem *item);
 // Re-register hosts and re-pull RegisteredStatusNotifierItems

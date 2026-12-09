@@ -61,6 +61,9 @@ typedef struct {
     Style menuitem_hover;
     int menu_font_size; // 0 = use default
     int menu_radius; // 0 = use default 10
+    int menu_icon_size; // 0 = use default 16
+    int menu_icon_gap; // icon->label gap; default 6
+    bool menu_icon_gap_set; // explicit icon-gap (allows 0)
     bool loaded;
 } StyleSheet;
 
