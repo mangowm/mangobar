@@ -64,6 +64,10 @@ typedef struct {
     int menu_icon_size; // 0 = use default 16
     int menu_icon_gap; // icon->label gap; default 6
     bool menu_icon_gap_set; // explicit icon-gap (allows 0)
+    int menu_separator_height; // separator row height; default 9
+    bool menu_separator_height_set; // explicit height (0 = disable)
+    uint32_t menu_separator_color; // separator line color (0xRRGGBBAA)
+    bool menu_separator_color_set;
     bool loaded;
 } StyleSheet;
 

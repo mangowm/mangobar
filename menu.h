@@ -46,6 +46,9 @@ int menu_node_visible_count(const MangobarMenuNode *node);
 const MangobarMenuNode *menu_node_visible_node(const MangobarMenuNode *node,
                                                int idx);
 
+// Whether a node is a separator item ("type" == "separator")
+bool menu_node_is_separator(const MangobarMenuNode *node);
+
 // Enter submenu / go back to parent; true on success
 bool menu_enter_child(MangobarMenu *menu, const MangobarMenuNode *node);
 bool menu_go_back(MangobarMenu *menu);

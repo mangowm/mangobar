@@ -251,13 +251,22 @@ bool menu_has_items(MangobarMenu *m) {
          menu_visible_count(m) > 0;
 }
 
+bool menu_node_is_separator(const MangobarMenuNode *node) {
+  return node && node->type && strcmp(node->type, "separator") == 0;
+}
+
+// A node is shown when visible and either a separator or has a label.
+static bool node_visible(const MangobarMenuNode *n) {
+  return n->visible && (menu_node_is_separator(n) || (n->label && *n->label));
+}
+
 int menu_visible_count(MangobarMenu *m) {
   if (!m || !m->current)
     return 0;
   int count = 0;
   for (int i = 0; i < m->current->child_count; i++) {
     const MangobarMenuNode *n = m->current->children[i];
-    if (n->visible && n->label && *n->label)
+    if (node_visible(n))
       count++;
   }
   return count;
@@ -269,7 +278,7 @@ const MangobarMenuNode *menu_visible_node(MangobarMenu *m, int idx) {
   int found = -1;
   for (int i = 0; i < m->current->child_count; i++) {
     const MangobarMenuNode *n = m->current->children[i];
-    if (n->visible && n->label && *n->label) {
+    if (node_visible(n)) {
       found++;
       if (found == idx)
         return n;
@@ -284,7 +293,7 @@ int menu_node_visible_count(const MangobarMenuNode *node) {
   int count = 0;
   for (int i = 0; i < node->child_count; i++) {
     const MangobarMenuNode *n = node->children[i];
-    if (n->visible && n->label && *n->label)
+    if (node_visible(n))
       count++;
   }
   return count;
@@ -297,7 +306,7 @@ const MangobarMenuNode *menu_node_visible_node(const MangobarMenuNode *node,
   int found = -1;
   for (int i = 0; i < node->child_count; i++) {
     const MangobarMenuNode *n = node->children[i];
-    if (n->visible && n->label && *n->label) {
+    if (node_visible(n)) {
       found++;
       if (found == idx)
         return n;
