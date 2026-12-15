@@ -9,6 +9,7 @@
 #include <pango/pangocairo.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <fcft/fcft.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -803,6 +804,13 @@ static struct {
 } custom_signal_map[MANGOBAR_MAX_CONFIGS * MANGOBAR_MAX_CUSTOM];
 static int custom_signal_count;
 static int signal_fd = -1;
+
+// SIGUSR1 toggles bar visibility, SIGUSR2 reloads config + CSS (like Waybar).
+// The handlers only set a flag and poke signal_fd; the event loop acts on it.
+static volatile sig_atomic_t usr1_pending, usr2_pending;
+static bool g_bars_hidden;   // bars hidden via SIGUSR1
+static char **g_argv;        // saved for the SIGUSR2 re-exec
+static char g_cfg_path[512]; // config file in use ("" = built-in default)
 
 static const struct wl_pointer_listener pointer_listener;
 static const struct wl_touch_listener touch_listener;
@@ -2519,6 +2527,8 @@ static void output_name_handler(void *data, struct zxdg_output_v1 *xdg_output,
       bar_destroy_surface(bar); // output changed to another profile
     bar->profile = profile;
     bar->rt = &g_runtimes[profile - g_config_set.profiles];
+    if (g_bars_hidden)
+      return; // created when the bars are shown again (SIGUSR1)
     bar_create_surface(bar);
     profile_custom_force_refresh(profile);
   } else if (bar->active) {
@@ -5425,6 +5435,88 @@ static void register_custom_signals(void) {
   }
 }
 
+static void user_signal_handler(int signo) {
+  if (signo == SIGUSR1)
+    usr1_pending = 1;
+  else if (signo == SIGUSR2)
+    usr2_pending = 1;
+  if (signal_fd >= 0) {
+    uint64_t one = 1;
+    ssize_t r = write(signal_fd, &one, sizeof(one));
+    (void)r;
+  }
+}
+
+static void register_user_signals(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = user_signal_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESTART;
+  sigaction(SIGUSR1, &sa, NULL);
+  sigaction(SIGUSR2, &sa, NULL);
+}
+
+// SIGUSR1: hide every bar by destroying its layer surface (this also frees
+// the exclusive zone), or recreate the surfaces to show them again.
+static void bars_set_hidden(bool hide) {
+  if (hide == g_bars_hidden)
+    return;
+  g_bars_hidden = hide;
+  Bar *b;
+  wl_list_for_each(b, &bar_list, link) {
+    if (hide && b->active) {
+      if (pointer_bar == b)
+        pointer_bar = NULL;
+      menu_output_removed(b->wl_output);
+      bar_destroy_surface(b);
+    } else if (!hide && !b->active && b->profile) {
+      bar_create_surface(b);
+      profile_custom_force_refresh(b->profile);
+      b->redraw = true;
+    }
+  }
+  IPC_LOG("[signal] bars %s\n", hide ? "hidden" : "shown");
+}
+
+// SIGUSR2: re-exec ourselves so config and CSS are read from scratch. The PID
+// stays the same, so whatever started mangobar keeps tracking it. A broken
+// config is rejected up front and the running bar is kept.
+static void reload_self(void) {
+  if (g_cfg_path[0]) {
+    MangoConfigSet *tmp = calloc(1, sizeof(*tmp));
+    char err[512] = "";
+    if (tmp && mango_config_set_load(tmp, g_cfg_path, err, sizeof(err)) != 0) {
+      fprintf(stderr, "mangobar: reload aborted, config error: %s\n", err);
+      mango_config_set_destroy(tmp);
+      free(tmp);
+      return;
+    }
+    if (tmp) {
+      mango_config_set_destroy(tmp);
+      free(tmp);
+    }
+  }
+  fprintf(stderr, "mangobar: reloading\n");
+  if (display)
+    wl_display_flush(display);
+  // Exec the binary by its real path, not /proc/self/exe: otherwise the
+  // process name becomes "exe" and `pkill -x mangobar` stops matching. If the
+  // binary was replaced (e.g. reinstalled), the new one is started.
+  char self[PATH_MAX];
+  ssize_t len = readlink("/proc/self/exe", self, sizeof(self) - 1);
+  if (len > 0) {
+    self[len] = '\0';
+    const char *del = " (deleted)";
+    size_t dl = strlen(del);
+    if ((size_t)len > dl && strcmp(self + len - dl, del) == 0)
+      self[len - dl] = '\0';
+    execv(self, g_argv);
+  }
+  execvp(g_argv[0], g_argv);
+  fprintf(stderr, "mangobar: reload failed: %s\n", strerror(errno));
+}
+
 static void event_loop() {
   int wl_fd = wl_display_get_fd(display);
   while (running) {
@@ -5516,6 +5608,14 @@ static void event_loop() {
       uint64_t v;
       while (read(signal_fd, &v, sizeof(v)) > 0)
         ;
+    }
+    if (usr1_pending) {
+      usr1_pending = 0;
+      bars_set_hidden(!g_bars_hidden);
+    }
+    if (usr2_pending) {
+      usr2_pending = 0;
+      reload_self(); // only returns if the reload was refused or failed
     }
     if (ipc_idx >= 0 && (fds[ipc_idx].revents & POLLIN)) {
       ssize_t n = read(ipc_fd, ipc_buf + ipc_buf_len,
@@ -5846,6 +5946,11 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
 int main(int argc, char **argv) {
   // Honor the user's locale for strftime (e.g. Chinese month/day names).
   setlocale(LC_TIME, "");
+  g_argv = argv;
+  // Ignore SIGUSR1/2 until their handlers are installed, so an early signal
+  // (e.g. a fast toggle right after a reload) cannot kill us.
+  signal(SIGUSR1, SIG_IGN);
+  signal(SIGUSR2, SIG_IGN);
 
   // Command-line overrides.
   const char *opt_config = NULL;
@@ -5891,6 +5996,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     fprintf(stderr, "Loaded config: %s\n", cfg_file);
+    snprintf(g_cfg_path, sizeof(g_cfg_path), "%s", cfg_file);
   } else {
     if (mango_config_set_parse(&g_config_set, default_config_jsonc, err,
                                sizeof(err)) != 0) {
@@ -6000,6 +6106,7 @@ int main(int argc, char **argv) {
   pulse_init();
   udev_init();
   register_custom_signals();
+  register_user_signals();
   signal(SIGTERM, exit);
   signal(SIGINT, exit);
   signal(SIGCHLD, SIG_IGN); // reap action command children

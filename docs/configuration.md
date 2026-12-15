@@ -181,3 +181,25 @@ Actions are configured through each module's `on-click` / `on-click-middle` /
 
 The special `activate` / `toggle` values are translated to the mangowm IPC
 commands `@view` and `@toggle` respectively.
+
+## Signals
+
+mangobar reacts to two user signals, which makes it easy to bind them to keys
+in the compositor:
+
+| Signal | Behavior |
+| --- | --- |
+| `SIGUSR1` | Toggle the bars: hide them (their exclusive zone is released too), or show them again |
+| `SIGUSR2` | Reload the configuration and CSS by restarting mangobar in place |
+
+```sh
+pkill -USR1 mangobar   # hide / show
+pkill -USR2 mangobar   # reload after editing config.jsonc or style.css
+```
+
+A reload checks the configuration first: if it has an error, the error is
+printed and the running bar is kept. The process ID stays the same, so
+whatever started mangobar keeps tracking it.
+
+Custom modules use realtime signals (`SIGRTMIN+N`) instead; see
+[Custom](/bar/modules/custom#signals).
