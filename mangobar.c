@@ -614,6 +614,7 @@ typedef struct Bar {
 static struct wl_display *display;
 static struct wl_compositor *compositor;
 static struct wl_shm *shm;
+static struct xdg_wm_base *xdg_wm_base;
 static struct zwlr_layer_shell_v1 *layer_shell;
 static struct zxdg_output_manager_v1 *output_manager;
 static struct wl_list bar_list;
@@ -735,12 +736,12 @@ typedef enum {
   TOUCH_TARGET_BAR,
   TOUCH_TARGET_MENU,
   TOUCH_TARGET_SUBMENU,
-  TOUCH_TARGET_GRAB,
 } TouchTarget;
 
 typedef struct {
   bool active;
   int32_t id;
+  uint32_t serial;
   struct wl_surface *surface;
   Bar *bar;
   TouchTarget target;
@@ -844,34 +845,6 @@ static int allocate_shm_file(size_t size) {
     return -1;
   }
   return fd;
-}
-
-// Create a fully transparent wl_buffer (for the grab layer)
-static struct wl_buffer *create_transparent_buffer(uint32_t w, uint32_t h,
-                                                   uint32_t *stride_out,
-                                                   uint32_t *bufsize_out) {
-  uint32_t stride = w * 4;
-  uint32_t bufsize = stride * h;
-  int fd = allocate_shm_file(bufsize);
-  if (fd < 0)
-    return NULL;
-  uint8_t *data = mmap(NULL, bufsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  if (data == MAP_FAILED) {
-    close(fd);
-    return NULL;
-  }
-  memset(data, 0, bufsize);
-  munmap(data, bufsize);
-  struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, bufsize);
-  struct wl_buffer *buf = wl_shm_pool_create_buffer(
-      pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
-  wl_shm_pool_destroy(pool);
-  close(fd);
-  if (stride_out)
-    *stride_out = stride;
-  if (bufsize_out)
-    *bufsize_out = bufsize;
-  return buf;
 }
 
 // ========== Text drawing ==========
@@ -2594,6 +2567,15 @@ static const struct wl_seat_listener seat_listener = {
     .name = seat_name,
 };
 
+static void xdg_wm_base_ping(void *data, struct xdg_wm_base *base,
+                             uint32_t serial) {
+  xdg_wm_base_pong(base, serial);
+}
+
+static const struct xdg_wm_base_listener xdg_wm_base_listener = {
+    .ping = xdg_wm_base_ping,
+};
+
 static void registry_global(void *data, struct wl_registry *registry,
                             uint32_t name, const char *interface,
                             uint32_t version) {
@@ -2601,6 +2583,10 @@ static void registry_global(void *data, struct wl_registry *registry,
     compositor = wl_registry_bind(registry, name, &wl_compositor_interface, 4);
   else if (strcmp(interface, wl_shm_interface.name) == 0)
     shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+  else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
+    xdg_wm_base = wl_registry_bind(registry, name, &xdg_wm_base_interface, 1);
+    xdg_wm_base_add_listener(xdg_wm_base, &xdg_wm_base_listener, NULL);
+  }
   else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0)
     layer_shell =
         wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, 1);
@@ -3068,8 +3054,9 @@ static void handle_module_action(Bar *bar, const char *module, int tag,
     sys_refresh = true;
 }
 
-static void menu_open(Bar *bar, MangobarTrayItem *item, double lx, double ly);
-static void tray_right_click(Bar *bar, double x, double y);
+static void menu_open(Bar *bar, MangobarTrayItem *item, double lx, double ly,
+                      uint32_t serial);
+static void tray_right_click(Bar *bar, double x, double y, uint32_t serial);
 
 static double smooth_scroll_threshold_at(const Bar *bar, double x) {
   if (bar->profile)
@@ -3087,7 +3074,7 @@ static double smooth_scroll_threshold_at(const Bar *bar, double x) {
 }
 
 static void dispatch_pointer_event(Bar *bar, double x, double y,
-                                   uint32_t button) {
+                                   uint32_t button, uint32_t serial) {
   if (!bar)
     return;
   if (bar->profile)
@@ -3096,7 +3083,7 @@ static void dispatch_pointer_event(Bar *bar, double x, double y,
     TrayHotspot *h = &bar->tray_hotspots[i];
     if (x >= h->x1 && x < h->x2) {
       if (button == BTN_RIGHT) {
-        tray_right_click(bar, x, y);
+        tray_right_click(bar, x, y, serial);
       } else {
         // Other clicks get global coordinates
         tray_handle_click(tray, h->item, bar->out_x + x, bar->out_y + y,
@@ -3122,7 +3109,8 @@ static void dispatch_pointer_event(Bar *bar, double x, double y,
 typedef struct {
   MangobarMenu *menu;
   struct wl_surface *surface;
-  struct zwlr_layer_surface_v1 *layer_surface;
+  struct xdg_surface *xdg_surface;
+  struct xdg_popup *xdg_popup;
   int scale; // buffer scale of the output the menu is on
   uint32_t width, height; // logical size
   uint32_t buf_width, buf_height, stride, bufsize;
@@ -3134,10 +3122,12 @@ typedef struct {
   int bar_h; // bar height (logical)
   int out_w, out_h; // output size for bounds clamping
   MangobarTrayItem *item; // associated tray item
+  Bar *parent_bar;
   struct wl_output *output;
   // Side submenu
   struct wl_surface *sub_surface;
-  struct zwlr_layer_surface_v1 *sub_layer_surface;
+  struct xdg_surface *sub_xdg_surface;
+  struct xdg_popup *sub_xdg_popup;
   uint32_t sub_width, sub_height; // logical size
   uint32_t sub_buf_width, sub_buf_height, sub_stride, sub_bufsize;
   int sub_hover;
@@ -3145,16 +3135,13 @@ typedef struct {
   const MangobarMenuNode *sub_node;
   bool sub_open;
   bool sub_configured;
-  // Fullscreen transparent grab layer: catches outside clicks
-  struct wl_surface *grab_surface;
-  struct zwlr_layer_surface_v1 *grab_layer_surface;
-  struct wl_buffer *grab_buffer;
-  uint32_t grab_width, grab_height, grab_stride, grab_bufsize;
   // Pending open when the Menu property isn't loaded yet
   char pending_id[512];
   Bar *pending_bar;
   int pending_x, pending_y;
+  uint32_t pending_serial;
   uint64_t pending_ms;
+  uint32_t trigger_serial;
   bool configured;
   bool open;
 } MenuPopup;
@@ -3168,20 +3155,18 @@ static void menu_layout_cb(void *data);
 static void submenu_destroy_surface(void);
 static void submenu_close(void);
 static void submenu_open(const MangobarMenuNode *node);
-static void grab_create(Bar *bar);
-static void grab_destroy(void);
 
 static void menu_close(void) {
   if (!popup.open)
     return;
   if (touch_state.surface == popup.surface ||
-      touch_state.surface == popup.sub_surface ||
-      touch_state.surface == popup.grab_surface)
+      touch_state.surface == popup.sub_surface)
     touch_state_reset();
-  grab_destroy();
   submenu_destroy_surface();
-  if (popup.layer_surface)
-    zwlr_layer_surface_v1_destroy(popup.layer_surface);
+  if (popup.xdg_popup)
+    xdg_popup_destroy(popup.xdg_popup);
+  if (popup.xdg_surface)
+    xdg_surface_destroy(popup.xdg_surface);
   if (popup.surface)
     wl_surface_destroy(popup.surface);
   menu_destroy(popup.menu);
@@ -3206,18 +3191,19 @@ static uint64_t now_ms(void) {
 }
 
 // Right-click a tray item: open menu, or queue a retry if not ready
-static void tray_right_click(Bar *bar, double x, double y) {
+static void tray_right_click(Bar *bar, double x, double y, uint32_t serial) {
   for (int i = 0; i < bar->tray_hotspot_count; i++) {
     TrayHotspot *h = &bar->tray_hotspots[i];
     if (x >= h->x1 && x < h->x2) {
       if (tray_item_has_menu(h->item)) {
-        menu_open(bar, h->item, x, y);
+        menu_open(bar, h->item, x, y, serial);
       } else {
         snprintf(popup.pending_id, sizeof(popup.pending_id), "%s",
                  tray_item_id(h->item));
         popup.pending_bar = bar;
         popup.pending_x = (int)x;
         popup.pending_y = (int)y;
+        popup.pending_serial = serial;
         popup.pending_ms = now_ms();
         tray_refresh(tray);
       }
@@ -3567,29 +3553,42 @@ static void draw_menu_popup(void) {
   wl_surface_commit(popup.surface);
 }
 
-static void popup_layer_configure(void *data,
-                                  struct zwlr_layer_surface_v1 *surface,
-                                  uint32_t serial, uint32_t w, uint32_t h) {
-  zwlr_layer_surface_v1_ack_configure(surface, serial);
-  popup.width = w;
-  popup.height = h;
+static void popup_configure(void *data, struct xdg_popup *xdg_popup, int32_t x,
+                            int32_t y, int32_t w, int32_t h) {
+  if (!popup.open || popup.xdg_popup != xdg_popup)
+    return;
+  if (w > 0)
+    popup.width = (uint32_t)w;
+  if (h > 0)
+    popup.height = (uint32_t)h;
+}
+
+static void popup_surface_configure(void *data, struct xdg_surface *surface,
+                                    uint32_t serial) {
+  xdg_surface_ack_configure(surface, serial);
+  if (!popup.open || popup.xdg_surface != surface)
+    return;
   uint32_t s = popup.scale > 0 ? (uint32_t)popup.scale : 1;
-  popup.buf_width = w * s;
-  popup.buf_height = h * s;
+  popup.buf_width = popup.width * s;
+  popup.buf_height = popup.height * s;
   popup.stride = popup.buf_width * 4;
   popup.bufsize = popup.stride * popup.buf_height;
   popup.configured = true;
   draw_menu_popup();
 }
 
-static void popup_layer_closed(void *data,
-                               struct zwlr_layer_surface_v1 *surface) {
-  menu_close();
+static void popup_done(void *data, struct xdg_popup *xdg_popup) {
+  if (popup.open && popup.xdg_popup == xdg_popup)
+    menu_close();
 }
 
-static const struct zwlr_layer_surface_v1_listener popup_layer_listener = {
-    .configure = popup_layer_configure,
-    .closed = popup_layer_closed,
+static const struct xdg_popup_listener popup_listener = {
+    .configure = popup_configure,
+    .popup_done = popup_done,
+};
+
+static const struct xdg_surface_listener popup_surface_listener = {
+    .configure = popup_surface_configure,
 };
 
 // Measure text width with pango (matches menu drawing)
@@ -3609,6 +3608,52 @@ static int pango_text_width(const char *text) {
   cairo_destroy(cr);
   cairo_surface_destroy(cs);
   return w;
+}
+
+static struct xdg_positioner *menu_positioner(int x, int y, uint32_t w,
+                                               uint32_t h) {
+  if (!xdg_wm_base)
+    return NULL;
+  struct xdg_positioner *positioner =
+      xdg_wm_base_create_positioner(xdg_wm_base);
+  if (!positioner)
+    return NULL;
+  xdg_positioner_set_size(positioner, (int32_t)w, (int32_t)h);
+  xdg_positioner_set_anchor_rect(positioner, x, y, 1, 1);
+  xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+  xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+  xdg_positioner_set_constraint_adjustment(
+      positioner, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_NONE);
+  return positioner;
+}
+
+static bool popup_create(void) {
+  if (!popup.open || !popup.parent_bar ||
+      !popup.parent_bar->layer_surface || !seat || !xdg_wm_base)
+    return false;
+
+  struct xdg_positioner *positioner = menu_positioner(
+      popup.margin_left, popup.margin_top, popup.width, popup.height);
+  if (!positioner)
+    return false;
+
+  popup.surface = wl_compositor_create_surface(compositor);
+  wl_surface_set_buffer_scale(popup.surface, popup.scale);
+  popup.xdg_surface =
+      xdg_wm_base_get_xdg_surface(xdg_wm_base, popup.surface);
+  xdg_surface_add_listener(popup.xdg_surface, &popup_surface_listener, NULL);
+  popup.xdg_popup =
+      xdg_surface_get_popup(popup.xdg_surface, NULL, positioner);
+  xdg_popup_add_listener(popup.xdg_popup, &popup_listener, NULL);
+
+  // A layer surface can be the parent of an xdg_popup. Grab the popup before
+  // its initial commit so the compositor owns outside-click dismissal.
+  zwlr_layer_surface_v1_get_popup(popup.parent_bar->layer_surface,
+                                  popup.xdg_popup);
+  xdg_popup_grab(popup.xdg_popup, seat, popup.trigger_serial);
+  xdg_positioner_destroy(positioner);
+  wl_surface_commit(popup.surface);
+  return true;
 }
 
 // Called after GetLayout: compute size, clamp position, redraw
@@ -3655,24 +3700,28 @@ static void menu_layout_cb(void *data) {
     mt = 0;
   if (popup.out_h > 0 && mt + (int)h > popup.out_h)
     mt = popup.out_h - (int)h;
-  zwlr_layer_surface_v1_set_margin(popup.layer_surface, mt, 0, 0, ml);
-  zwlr_layer_surface_v1_set_size(popup.layer_surface, w, h);
-  wl_surface_commit(popup.surface);
   popup.margin_left = ml;
   popup.margin_top = mt;
+  popup.width = w;
+  popup.height = h;
   IPC_LOG("[menu] layout bar_h=%d mt=%d ml=%d w=%u h=%u\n", popup.bar_h, mt,
           ml, w, h);
+  if (!popup.surface && !popup_create())
+    menu_close();
 }
 
 // ---------- Submenu (side popup) ----------
 static void submenu_destroy_surface(void) {
   if (touch_state.surface == popup.sub_surface)
     touch_state_reset();
-  if (popup.sub_layer_surface)
-    zwlr_layer_surface_v1_destroy(popup.sub_layer_surface);
+  if (popup.sub_xdg_popup)
+    xdg_popup_destroy(popup.sub_xdg_popup);
+  if (popup.sub_xdg_surface)
+    xdg_surface_destroy(popup.sub_xdg_surface);
   if (popup.sub_surface)
     wl_surface_destroy(popup.sub_surface);
-  popup.sub_layer_surface = NULL;
+  popup.sub_xdg_popup = NULL;
+  popup.sub_xdg_surface = NULL;
   popup.sub_surface = NULL;
   popup.sub_open = false;
   popup.sub_configured = false;
@@ -3800,33 +3849,47 @@ static void draw_submenu(void) {
   wl_surface_commit(popup.sub_surface);
 }
 
-static void submenu_layer_configure(void *data,
-                                    struct zwlr_layer_surface_v1 *surface,
-                                    uint32_t serial, uint32_t w, uint32_t h) {
-  zwlr_layer_surface_v1_ack_configure(surface, serial);
-  popup.sub_width = w;
-  popup.sub_height = h;
+static void submenu_popup_configure(void *data, struct xdg_popup *xdg_popup,
+                                    int32_t x, int32_t y, int32_t w, int32_t h) {
+  if (!popup.sub_open || popup.sub_xdg_popup != xdg_popup)
+    return;
+  if (w > 0)
+    popup.sub_width = (uint32_t)w;
+  if (h > 0)
+    popup.sub_height = (uint32_t)h;
+}
+
+static void submenu_surface_configure(void *data,
+                                      struct xdg_surface *surface,
+                                      uint32_t serial) {
+  xdg_surface_ack_configure(surface, serial);
+  if (!popup.sub_open || popup.sub_xdg_surface != surface)
+    return;
   uint32_t s = popup.scale > 0 ? (uint32_t)popup.scale : 1;
-  popup.sub_buf_width = w * s;
-  popup.sub_buf_height = h * s;
+  popup.sub_buf_width = popup.sub_width * s;
+  popup.sub_buf_height = popup.sub_height * s;
   popup.sub_stride = popup.sub_buf_width * 4;
   popup.sub_bufsize = popup.sub_stride * popup.sub_buf_height;
   popup.sub_configured = true;
   draw_submenu();
 }
 
-static void submenu_layer_closed(void *data,
-                                 struct zwlr_layer_surface_v1 *surface) {
-  submenu_destroy_surface();
+static void submenu_popup_done(void *data, struct xdg_popup *xdg_popup) {
+  if (popup.sub_open && popup.sub_xdg_popup == xdg_popup)
+    submenu_destroy_surface();
 }
 
-static const struct zwlr_layer_surface_v1_listener submenu_layer_listener = {
-    .configure = submenu_layer_configure,
-    .closed = submenu_layer_closed,
+static const struct xdg_popup_listener submenu_popup_listener = {
+    .configure = submenu_popup_configure,
+    .popup_done = submenu_popup_done,
+};
+
+static const struct xdg_surface_listener submenu_surface_listener = {
+    .configure = submenu_surface_configure,
 };
 
 static void submenu_open(const MangobarMenuNode *node) {
-  if (!popup.open || !node || node->child_count == 0)
+  if (!popup.open || !popup.xdg_popup || !node || node->child_count == 0)
     return;
   if (popup.sub_open && popup.sub_node == node)
     return;
@@ -3861,97 +3924,32 @@ static void submenu_open(const MangobarMenuNode *node) {
       mt = 0;
   }
 
+  struct xdg_positioner *positioner =
+      menu_positioner(ml - popup.margin_left, mt - popup.margin_top, w, h);
+  if (!positioner)
+    return;
+
   popup.sub_node = node;
   popup.sub_hover = -1;
+  popup.sub_width = w;
+  popup.sub_height = h;
+  popup.sub_configured = false;
   popup.sub_surface = wl_compositor_create_surface(compositor);
   wl_surface_set_buffer_scale(popup.sub_surface, popup.scale);
-  popup.sub_layer_surface = zwlr_layer_shell_v1_get_layer_surface(
-      layer_shell, popup.sub_surface, popup.output,
-      ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "mangobar-menu-sub");
-  zwlr_layer_surface_v1_add_listener(popup.sub_layer_surface,
-                                     &submenu_layer_listener, NULL);
-  zwlr_layer_surface_v1_set_anchor(
-      popup.sub_layer_surface,
-      ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
-  zwlr_layer_surface_v1_set_margin(popup.sub_layer_surface, mt, 0, 0, ml);
-  zwlr_layer_surface_v1_set_size(popup.sub_layer_surface, w, h);
-  zwlr_layer_surface_v1_set_exclusive_zone(popup.sub_layer_surface, 0);
-  wl_surface_commit(popup.sub_surface);
+  popup.sub_xdg_surface =
+      xdg_wm_base_get_xdg_surface(xdg_wm_base, popup.sub_surface);
+  xdg_surface_add_listener(popup.sub_xdg_surface, &submenu_surface_listener,
+                           NULL);
+  popup.sub_xdg_popup = xdg_surface_get_popup(
+      popup.sub_xdg_surface, popup.xdg_surface, positioner);
+  xdg_popup_add_listener(popup.sub_xdg_popup, &submenu_popup_listener, NULL);
   popup.sub_open = true;
-  popup.sub_configured = false;
+  xdg_positioner_destroy(positioner);
+  wl_surface_commit(popup.sub_surface);
 }
 
-// ---------- Fullscreen transparent grab layer ----------
-static void grab_layer_configure(void *data,
-                                 struct zwlr_layer_surface_v1 *surface,
-                                 uint32_t serial, uint32_t w, uint32_t h) {
-  zwlr_layer_surface_v1_ack_configure(surface, serial);
-  uint32_t s = popup.scale > 0 ? (uint32_t)popup.scale : 1;
-  uint32_t bw = w * s, bh = h * s;
-  if (popup.grab_width == bw && popup.grab_height == bh && popup.grab_buffer)
-    return;
-  if (popup.grab_buffer) {
-    wl_buffer_destroy(popup.grab_buffer);
-    popup.grab_buffer = NULL;
-  }
-  popup.grab_width = bw;
-  popup.grab_height = bh;
-  popup.grab_buffer = create_transparent_buffer(
-      bw, bh, &popup.grab_stride, &popup.grab_bufsize);
-  if (popup.grab_buffer) {
-    wl_surface_attach(popup.grab_surface, popup.grab_buffer, 0, 0);
-    wl_surface_commit(popup.grab_surface);
-  }
-}
-
-static void grab_layer_closed(void *data,
-                              struct zwlr_layer_surface_v1 *surface) {
-  if (popup.open)
-    menu_close();
-}
-
-static const struct zwlr_layer_surface_v1_listener grab_layer_listener = {
-    .configure = grab_layer_configure,
-    .closed = grab_layer_closed,
-};
-
-static void grab_create(Bar *bar) {
-  popup.grab_surface = wl_compositor_create_surface(compositor);
-  wl_surface_set_buffer_scale(popup.grab_surface, bar->scale);
-  popup.grab_layer_surface = zwlr_layer_shell_v1_get_layer_surface(
-      layer_shell, popup.grab_surface, bar->wl_output,
-      ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "mangobar-menu-grab");
-  zwlr_layer_surface_v1_add_listener(popup.grab_layer_surface,
-                                     &grab_layer_listener, NULL);
-  zwlr_layer_surface_v1_set_anchor(
-      popup.grab_layer_surface,
-      ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-          ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT |
-          ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
-  zwlr_layer_surface_v1_set_exclusive_zone(popup.grab_layer_surface, 0);
-  zwlr_layer_surface_v1_set_keyboard_interactivity(
-      popup.grab_layer_surface,
-      ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-  wl_surface_commit(popup.grab_surface);
-}
-
-static void grab_destroy(void) {
-  if (touch_state.surface == popup.grab_surface)
-    touch_state_reset();
-  if (popup.grab_layer_surface)
-    zwlr_layer_surface_v1_destroy(popup.grab_layer_surface);
-  if (popup.grab_surface)
-    wl_surface_destroy(popup.grab_surface);
-  if (popup.grab_buffer)
-    wl_buffer_destroy(popup.grab_buffer);
-  popup.grab_layer_surface = NULL;
-  popup.grab_surface = NULL;
-  popup.grab_buffer = NULL;
-  popup.grab_width = popup.grab_height = 0;
-  popup.grab_stride = popup.grab_bufsize = 0;
-}
-
-static void menu_open(Bar *bar, MangobarTrayItem *item, double lx, double ly) {
+static void menu_open(Bar *bar, MangobarTrayItem *item, double lx, double ly,
+                      uint32_t serial) {
   menu_close();
   const char *svc = tray_item_service(item);
   const char *mp = tray_item_menu_path(item);
@@ -3963,20 +3961,12 @@ static void menu_open(Bar *bar, MangobarTrayItem *item, double lx, double ly) {
   popup.menu = menu_init(bus, svc, mp, menu_layout_cb, NULL);
   if (!popup.menu)
     return;
+  popup.pending_id[0] = '\0';
+  popup.pending_bar = NULL;
+  popup.parent_bar = bar;
   popup.output = bar->wl_output;
   popup.scale = bar->scale > 0 ? bar->scale : 1;
-  // Create the grab layer first (below the menu) to catch outside clicks
-  grab_create(bar);
-  popup.surface = wl_compositor_create_surface(compositor);
-  wl_surface_set_buffer_scale(popup.surface, popup.scale);
-  popup.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
-      layer_shell, popup.surface, popup.output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
-      "mangobar-menu");
-  zwlr_layer_surface_v1_add_listener(popup.layer_surface, &popup_layer_listener,
-                                     NULL);
-  zwlr_layer_surface_v1_set_anchor(
-      popup.layer_surface, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
-                               ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+  popup.trigger_serial = serial;
   // Record position / output size for layout clamping
   popup.lx = (int)lx;
   popup.ly = (int)ly;
@@ -3986,13 +3976,6 @@ static void menu_open(Bar *bar, MangobarTrayItem *item, double lx, double ly) {
   IPC_LOG("[menu] open bar_height=%u bar_h=%d lx=%d ly=%d out=%dx%d\n",
           bar->height, popup.bar_h, popup.lx, popup.ly, popup.out_w,
           popup.out_h);
-  // Initial position: below the systray, no overlap
-  int top = 10;
-  int left = popup.lx > 10 ? popup.lx - 10 : 0;
-  zwlr_layer_surface_v1_set_margin(popup.layer_surface, top, 0, 0, left);
-  zwlr_layer_surface_v1_set_size(popup.layer_surface, 10, 10);
-  zwlr_layer_surface_v1_set_exclusive_zone(popup.layer_surface, 0);
-  wl_surface_commit(popup.surface);
   popup.open = true;
   popup.hover = -1;
   popup.configured = false;
@@ -4032,18 +4015,6 @@ static void wl_pointer_enter(void *data, struct wl_pointer *wl_pointer,
       pointer_on_sub = true;
       popup.outside_since = 0;
       update_submenu_hover(pointer_y);
-    } else if (popup.grab_surface && surface == popup.grab_surface) {
-      // Grab layer: keep the menu open; button handler closes it
-      popup_pointer = false;
-      pointer_on_sub = false;
-      popup.outside_since = 0;
-      // Grab coords match the bar (same output origin) for tray hit-testing
-      Bar *gb;
-      wl_list_for_each(gb, &bar_list, link)
-          if (gb->wl_output == popup.output) {
-            pointer_bar = gb;
-            break;
-          }
     } else {
       // Moving to the bar keeps it open; other windows count as outside
       bool is_bar = false;
@@ -4138,12 +4109,12 @@ static void wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
       menu_close();
       // Right-click a tray item: close old menu, open the new one
       if (pointer_bar && button == BTN_RIGHT)
-        tray_right_click(pointer_bar, pointer_x, pointer_y);
+        tray_right_click(pointer_bar, pointer_x, pointer_y, serial);
     }
     return;
   }
   if (pointer_bar)
-    dispatch_pointer_event(pointer_bar, pointer_x, pointer_y, button);
+    dispatch_pointer_event(pointer_bar, pointer_x, pointer_y, button, serial);
 }
 
 static void wl_pointer_axis(void *data, struct wl_pointer *wl_pointer,
@@ -4210,7 +4181,7 @@ static void wl_pointer_frame(void *data, struct wl_pointer *wl_pointer) {
     if (pointer_bar && n > 0 && dir != 0) {
       for (int i = 0; i < n; i++) {
         uint32_t btn = (a == 0) ? (dir < 0 ? 4 : 5) : (dir < 0 ? 6 : 7);
-        dispatch_pointer_event(pointer_bar, pointer_x, pointer_y, btn);
+        dispatch_pointer_event(pointer_bar, pointer_x, pointer_y, btn, 0);
       }
     }
 
@@ -4272,8 +4243,6 @@ static TouchTarget touch_target_at(struct wl_surface *surface, Bar **bar) {
       return TOUCH_TARGET_MENU;
     if (popup.sub_open && surface == popup.sub_surface)
       return TOUCH_TARGET_SUBMENU;
-    if (surface == popup.grab_surface)
-      return TOUCH_TARGET_GRAB;
   }
   *bar = bar_for_surface(surface);
   return *bar ? TOUCH_TARGET_BAR : TOUCH_TARGET_NONE;
@@ -4287,7 +4256,8 @@ static void touch_activate_tap(void) {
       menu_close();
     else if (touch_state.bar)
       dispatch_pointer_event(touch_state.bar, touch_state.last_x,
-                             touch_state.last_y, BTN_LEFT);
+                             touch_state.last_y, BTN_LEFT,
+                             touch_state.serial);
     break;
   case TOUCH_TARGET_MENU:
     if (popup.open && touch_state.surface == popup.surface) {
@@ -4303,10 +4273,6 @@ static void touch_activate_tap(void) {
       if (popup.sub_hover >= 0)
         menu_activate_submenu_row(popup.sub_hover);
     }
-    break;
-  case TOUCH_TARGET_GRAB:
-    if (popup.open)
-      menu_close();
     break;
   case TOUCH_TARGET_NONE:
     break;
@@ -4328,6 +4294,7 @@ static void wl_touch_down(void *data, struct wl_touch *wl_touch,
   TouchTarget target = touch_target_at(surface, &bar);
   touch_state.active = true;
   touch_state.id = id;
+  touch_state.serial = serial;
   touch_state.surface = surface;
   touch_state.bar = bar;
   touch_state.target = target;
@@ -5622,10 +5589,11 @@ static void event_loop() {
       MangobarTrayItem *pi = find_tray_item(popup.pending_id);
       Bar *pb = popup.pending_bar;
       int px = popup.pending_x, py = popup.pending_y;
+      uint32_t pserial = popup.pending_serial;
       popup.pending_id[0] = '\0';
       popup.pending_bar = NULL;
       if (pi && pb && tray_item_has_menu(pi))
-        menu_open(pb, pi, px, py);
+        menu_open(pb, pi, px, py, pserial);
     }
     static time_t last_tick;
     if (sec - last_tick >= 5) {
@@ -5979,7 +5947,7 @@ int main(int argc, char **argv) {
   struct wl_registry *registry = wl_display_get_registry(display);
   wl_registry_add_listener(registry, &registry_listener, NULL);
   wl_display_roundtrip(display);
-  if (!compositor || !shm || !layer_shell || !output_manager)
+  if (!compositor || !shm || !xdg_wm_base || !layer_shell || !output_manager)
     return 1;
 
   if (!cursor_shape_manager) {
