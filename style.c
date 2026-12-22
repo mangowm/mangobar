@@ -803,7 +803,23 @@ static int style_parse_internal(StyleSheet *ss, const char *buf,
       if (prop[0]) {
         if (is_menu_rule && strcmp(prop, "font-size") == 0)
           ss->menu_font_size = parse_int(vp);
-        else
+        else if (is_menu_rule && strcmp(prop, "icon-size") == 0)
+          ss->menu_icon_size = parse_int(vp);
+        else if (is_menu_rule && strcmp(prop, "icon-gap") == 0) {
+          ss->menu_icon_gap = parse_int(vp);
+          ss->menu_icon_gap_set = true;
+        } else if (is_menu_rule && strcmp(prop, "separator-height") == 0) {
+          ss->menu_separator_height = parse_int(vp);
+          ss->menu_separator_height_set = true;
+        } else if (is_menu_rule && strcmp(prop, "separator-color") == 0) {
+          char color_buf[64];
+          uint32_t c;
+          if (resolve_color_value(ss, vp, color_buf, sizeof(color_buf)) &&
+              parse_hex_color(color_buf, &c)) {
+            ss->menu_separator_color = c;
+            ss->menu_separator_color_set = true;
+          }
+        } else
           apply_decl(ss, &decl, prop, vp);
       }
     }
