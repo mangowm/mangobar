@@ -3132,6 +3132,7 @@ typedef struct {
   uint32_t width, height; // logical size
   uint32_t buf_width, buf_height, stride, bufsize;
   int item_h;
+  int font_height; // rendered menu font height
   int hover; // hovered row (incl. back row), -1 = none
   uint64_t hover_ms; // hover start time (ms) for delayed submenu open
   uint64_t outside_since; // time pointer left our surfaces; 0 = inside
@@ -3398,44 +3399,124 @@ static void menu_draw_text(cairo_t *cr, const char *text, double x, double y,
 }
 
 static int pango_text_width(const char *text);
+static int pango_font_height(void);
 
-// Width reserved for a state indicator column (checkmark/radio), cached.
-static int menu_indicator_col(void) {
-  static int w = -1;
-  if (w < 0) {
-    int a = pango_text_width("✓");
-    int b = pango_text_width("●");
-    w = (a > b ? a : b) + 6;
-  }
-  return w;
-}
+#define MENU_INDICATOR_MIN_SIZE 14
+#define MENU_INDICATOR_GAP 6
 
-// State indicator glyph for toggle/radio menu items, or NULL if none.
-static const char *menu_state_glyph(const MangobarMenuNode *n) {
+typedef enum {
+  MENU_INDICATOR_NONE,
+  MENU_INDICATOR_CHECKBOX,
+  MENU_INDICATOR_RADIO,
+} MenuIndicatorKind;
+
+static MenuIndicatorKind menu_indicator_kind(const MangobarMenuNode *n) {
   if (!n)
-    return NULL;
+    return MENU_INDICATOR_NONE;
   const char *tt = n->toggle_type ? n->toggle_type : n->type;
   if (!tt)
-    return NULL;
+    return MENU_INDICATOR_NONE;
   if (strcmp(tt, "checkmark") == 0 || strcmp(tt, "toggle") == 0)
-    return n->toggle_state > 0 ? "✓" : NULL;
+    return MENU_INDICATOR_CHECKBOX;
   if (strcmp(tt, "radio") == 0)
-    return n->toggle_state > 0 ? "●" : "○";
-  return NULL;
+    return MENU_INDICATOR_RADIO;
+  return MENU_INDICATOR_NONE;
+}
+
+static int menu_indicator_size(void) {
+  if (popup.font_height > 0)
+    return popup.font_height;
+  int size = popup.item_h - 6;
+  return size > MENU_INDICATOR_MIN_SIZE ? size : MENU_INDICATOR_MIN_SIZE;
+}
+
+static double menu_linear_channel(double c) {
+  if (c <= 0.04045)
+    return c / 12.92;
+  return pow((c + 0.055) / 1.055, 2.4);
+}
+
+// Pick whichever of black or white has the higher WCAG contrast ratio.
+static double menu_indicator_ink(double r, double g, double b) {
+  double lum = 0.2126 * menu_linear_channel(r) +
+               0.7152 * menu_linear_channel(g) +
+               0.0722 * menu_linear_channel(b);
+  double white_contrast = 1.05 / (lum + 0.05);
+  double black_contrast = (lum + 0.05) / 0.05;
+  return white_contrast >= black_contrast ? 1.0 : 0.0;
+}
+
+// Draw Waybar/GTK-style indicators directly: a borderless neutral box when
+// unchecked, and the menu item hover color with a contrasting mark when
+// checked.
+static void menu_draw_indicator(cairo_t *cr, const MangobarMenuNode *n,
+                                double x, double y, double hov_r,
+                                double hov_g, double hov_b) {
+  MenuIndicatorKind kind = menu_indicator_kind(n);
+  if (kind == MENU_INDICATOR_NONE)
+    return;
+
+  double box = menu_indicator_size();
+  double scale = box / 14.0;
+  double cx = x + box / 2.0;
+  double cy = y + 2 + box / 2.0;
+  double ink = menu_indicator_ink(hov_r, hov_g, hov_b);
+  cairo_save(cr);
+
+  if (kind == MENU_INDICATOR_CHECKBOX) {
+    cairo_rounded_rect(cr, cx - box / 2.0, cy - box / 2.0, box, box,
+                       3 * scale);
+    if (n->toggle_state > 0) {
+      cairo_set_source_rgb(cr, hov_r, hov_g, hov_b);
+      cairo_fill(cr);
+      cairo_set_source_rgb(cr, ink, ink, ink);
+      cairo_set_line_width(cr, 1.75 * scale);
+      cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+      cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+      cairo_move_to(cr, cx - 3.4 * scale, cy + 1.4 * scale);
+      cairo_line_to(cr, cx - 0.8 * scale, cy + 4 * scale);
+      cairo_line_to(cr, cx + 3.9 * scale, cy - 3.3 * scale);
+      cairo_stroke(cr);
+    } else if (n->toggle_state < 0) {
+      cairo_set_source_rgb(cr, hov_r, hov_g, hov_b);
+      cairo_fill(cr);
+      cairo_set_source_rgb(cr, ink, ink, ink);
+      cairo_rounded_rect(cr, cx - 3.5 * scale, cy - scale, 7 * scale,
+                         2 * scale, scale);
+      cairo_fill(cr);
+    } else {
+      cairo_set_source_rgb(cr, 0.37, 0.37, 0.37);
+      cairo_fill(cr);
+    }
+  } else {
+    cairo_arc(cr, cx, cy, box / 2.0, 0, 2 * G_PI);
+    if (n->toggle_state > 0) {
+      cairo_set_source_rgb(cr, hov_r, hov_g, hov_b);
+      cairo_fill(cr);
+      cairo_set_source_rgb(cr, ink, ink, ink);
+      cairo_arc(cr, cx, cy, 3.25 * scale, 0, 2 * G_PI);
+      cairo_fill(cr);
+    } else if (n->toggle_state < 0) {
+      cairo_set_source_rgb(cr, hov_r, hov_g, hov_b);
+      cairo_fill(cr);
+      cairo_set_source_rgb(cr, ink, ink, ink);
+      cairo_rounded_rect(cr, cx - 3.5 * scale, cy - scale, 7 * scale,
+                         2 * scale, scale);
+      cairo_fill(cr);
+    } else {
+      cairo_set_source_rgb(cr, 0.37, 0.37, 0.37);
+      cairo_fill(cr);
+    }
+  }
+  cairo_restore(cr);
 }
 
 // Whether a menu item reserves an indicator column (stable layout when the
 // state changes between checked/unchecked).
 static int menu_indicator_gap(const MangobarMenuNode *n) {
-  if (!n)
-    return 0;
-  const char *tt = n->toggle_type ? n->toggle_type : n->type;
-  if (!tt)
-    return 0;
-  if (strcmp(tt, "checkmark") == 0 || strcmp(tt, "toggle") == 0 ||
-      strcmp(tt, "radio") == 0)
-    return menu_indicator_col();
-  return 0;
+  return menu_indicator_kind(n) == MENU_INDICATOR_NONE ? 0
+                                                       : menu_indicator_size() +
+                                                             MENU_INDICATOR_GAP;
 }
 
 static void argb_to_rgb(uint32_t c, double *r, double *g, double *b) {
@@ -3557,9 +3638,7 @@ static void draw_menu_popup(void) {
     }
     int ig = menu_indicator_gap(n);
     double tx = MENU_PAD_H + ig;
-    const char *glyph = menu_state_glyph(n);
-    if (glyph)
-      menu_draw_text(cr, glyph, MENU_PAD_H, y + 2, lr, lg, lb);
+    menu_draw_indicator(cr, n, MENU_PAD_H, y, hovbg_r, hovbg_g, hovbg_b);
     menu_draw_text(cr, label, tx, y + 2, lr, lg, lb);
     if (menu_node_has_children(n)) {
       PangoLayout *l = pango_cairo_create_layout(cr);
@@ -3642,6 +3721,22 @@ static int pango_text_width(const char *text) {
   return w;
 }
 
+static int pango_font_height(void) {
+  cairo_surface_t *cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+  cairo_t *cr = cairo_create(cs);
+  PangoLayout *l = pango_cairo_create_layout(cr);
+  PangoFontDescription *fd = build_menu_font();
+  pango_layout_set_font_description(l, fd);
+  pango_font_description_free(fd);
+  pango_layout_set_text(l, "Mg", -1);
+  int w, h;
+  pango_layout_get_pixel_size(l, &w, &h);
+  g_object_unref(l);
+  cairo_destroy(cr);
+  cairo_surface_destroy(cs);
+  return h;
+}
+
 static struct xdg_positioner *menu_positioner(int x, int y, uint32_t w,
                                                uint32_t h) {
   if (!xdg_wm_base)
@@ -3700,7 +3795,10 @@ static void menu_layout_cb(void *data) {
     menu_close();
     return;
   }
+  popup.font_height = pango_font_height();
   int item_h = font->ascent + font->descent + 6;
+  if (item_h < popup.font_height + 6)
+    item_h = popup.font_height + 6;
   if (item_h < 20)
     item_h = 20;
   popup.item_h = item_h;
@@ -3884,9 +3982,7 @@ static void draw_submenu(MenuSubmenu *submenu) {
     }
     int ig = menu_indicator_gap(n);
     double tx = MENU_PAD_H + ig;
-    const char *glyph = menu_state_glyph(n);
-    if (glyph)
-      menu_draw_text(cr, glyph, MENU_PAD_H, y + 2, lr, lg, lb);
+    menu_draw_indicator(cr, n, MENU_PAD_H, y, hovbg_r, hovbg_g, hovbg_b);
     menu_draw_text(cr, label, tx, y + 2, lr, lg, lb);
     if (menu_node_has_children(n)) {
       PangoLayout *l = pango_cairo_create_layout(cr);
