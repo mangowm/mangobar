@@ -3106,6 +3106,23 @@ static void dispatch_pointer_event(Bar *bar, double x, double y,
 #define MENU_PAD_H 10
 #define MENU_PAD_V 4
 
+typedef struct MenuSubmenu MenuSubmenu;
+struct MenuSubmenu {
+  MenuSubmenu *parent;
+  MenuSubmenu *next;
+  struct wl_surface *surface;
+  struct xdg_surface *xdg_surface;
+  struct xdg_popup *xdg_popup;
+  uint32_t width, height; // logical size
+  uint32_t buf_width, buf_height, stride, bufsize;
+  int margin_left, margin_top; // absolute output position
+  const MangobarMenuNode *node;
+  int hover; // hovered row, -1 = none
+  uint64_t hover_ms; // hover start time (ms) for delayed child open
+  bool configured;
+  bool opens_left; // keep the whole submenu chain on one side
+};
+
 typedef struct {
   MangobarMenu *menu;
   struct wl_surface *surface;
@@ -3124,17 +3141,8 @@ typedef struct {
   MangobarTrayItem *item; // associated tray item
   Bar *parent_bar;
   struct wl_output *output;
-  // Side submenu
-  struct wl_surface *sub_surface;
-  struct xdg_surface *sub_xdg_surface;
-  struct xdg_popup *sub_xdg_popup;
-  uint32_t sub_width, sub_height; // logical size
-  uint32_t sub_buf_width, sub_buf_height, sub_stride, sub_bufsize;
-  int sub_hover;
   int margin_left, margin_top; // main menu position in the output
-  const MangobarMenuNode *sub_node;
-  bool sub_open;
-  bool sub_configured;
+  MenuSubmenu *submenus; // head of the active submenu chain
   // Pending open when the Menu property isn't loaded yet
   char pending_id[512];
   Bar *pending_bar;
@@ -3147,22 +3155,24 @@ typedef struct {
 } MenuPopup;
 static MenuPopup popup;
 static bool popup_pointer; // whether pointer is on the popup
-static bool pointer_on_sub; // whether pointer is on the submenu
+static MenuSubmenu *pointer_submenu; // non-NULL when pointer is on a submenu
 
 static void draw_menu_popup(void);
-static void draw_submenu(void);
+static void draw_submenu(MenuSubmenu *submenu);
 static void menu_layout_cb(void *data);
-static void submenu_destroy_surface(void);
-static void submenu_close(void);
-static void submenu_open(const MangobarMenuNode *node);
+static void submenu_close_all(void);
+static void submenu_close_children(MenuSubmenu *parent);
+static void submenu_open(MenuSubmenu *parent, const MangobarMenuNode *node);
+static MenuSubmenu *menu_submenu_from_surface(struct wl_surface *surface);
 
 static void menu_close(void) {
   if (!popup.open)
     return;
-  if (touch_state.surface == popup.surface ||
-      touch_state.surface == popup.sub_surface)
+  if (touch_state.active &&
+      (touch_state.target == TOUCH_TARGET_MENU ||
+       touch_state.target == TOUCH_TARGET_SUBMENU))
     touch_state_reset();
-  submenu_destroy_surface();
+  submenu_close_all();
   if (popup.xdg_popup)
     xdg_popup_destroy(popup.xdg_popup);
   if (popup.xdg_surface)
@@ -3172,7 +3182,7 @@ static void menu_close(void) {
   menu_destroy(popup.menu);
   memset(&popup, 0, sizeof(popup));
   popup_pointer = false;
-  pointer_on_sub = false;
+  pointer_submenu = NULL;
 }
 
 static void menu_output_removed(struct wl_output *output) {
@@ -3221,6 +3231,10 @@ static MangobarTrayItem *find_tray_item(const char *id) {
   return NULL;
 }
 
+static bool menu_node_has_children(const MangobarMenuNode *node) {
+  return node && menu_node_visible_count(node) > 0;
+}
+
 static void update_menu_hover(double y) {
   int row = popup.item_h > 0 ? (int)(y / popup.item_h) : -1;
   int rows = menu_visible_count(popup.menu) +
@@ -3230,55 +3244,65 @@ static void update_menu_hover(double y) {
   if (row != popup.hover) {
     popup.hover = row;
     popup.hover_ms = now_ms();
-    if (row < 0) {
-      submenu_close();
-    } else {
-      const MangobarMenuNode *n = menu_visible_node(popup.menu, row);
-      if (!n || n->child_count == 0)
-        submenu_close();
+    const MangobarMenuNode *n =
+        row >= 0 ? menu_visible_node(popup.menu, row) : NULL;
+    if (!menu_node_has_children(n) ||
+        (popup.submenus && popup.submenus->node != n)) {
+      submenu_close_all();
     }
     if (popup.configured)
       draw_menu_popup();
   }
 }
 
-static void update_submenu_hover(double y) {
-  if (!popup.sub_open || !popup.sub_node)
+static void update_submenu_hover(MenuSubmenu *submenu, double y) {
+  if (!submenu || !submenu->node)
     return;
   int row = popup.item_h > 0 ? (int)(y / popup.item_h) : -1;
-  int vis = menu_node_visible_count(popup.sub_node);
+  int vis = menu_node_visible_count(submenu->node);
   if (row >= vis)
     row = -1;
-  if (row != popup.sub_hover) {
-    popup.sub_hover = row;
-    if (popup.sub_configured)
-      draw_submenu();
+  if (row != submenu->hover) {
+    submenu->hover = row;
+    submenu->hover_ms = now_ms();
+    const MangobarMenuNode *n =
+        row >= 0 ? menu_node_visible_node(submenu->node, row) : NULL;
+    if (!menu_node_has_children(n) || (submenu->next &&
+                                      submenu->next->node != n))
+      submenu_close_children(submenu);
+    if (submenu->configured)
+      draw_submenu(submenu);
   }
 }
 
 // Auto-open a submenu after hovering ~300ms
 static void menu_hover_tick(void) {
-  if (!popup.open || !popup_pointer || pointer_on_sub || popup.hover < 0 ||
-      touch_state.active)
+  if (!popup.open || !popup_pointer || touch_state.active)
     return;
-  const MangobarMenuNode *n = menu_visible_node(popup.menu, popup.hover);
-  if (popup.sub_open && popup.sub_node != n)
-    submenu_close();
-  if (!n || n->child_count == 0)
+  MenuSubmenu *parent = pointer_submenu;
+  int row = parent ? parent->hover : popup.hover;
+  if (row < 0)
     return;
-  if (popup.sub_open && popup.sub_node == n)
+  const MangobarMenuNode *n =
+      parent ? menu_node_visible_node(parent->node, row)
+             : menu_visible_node(popup.menu, row);
+  if (!menu_node_has_children(n))
     return;
-  if (now_ms() - popup.hover_ms < 300)
+  MenuSubmenu *child = parent ? parent->next : popup.submenus;
+  if (child && child->node == n)
     return;
-  submenu_open(n);
+  uint64_t hover_ms = parent ? parent->hover_ms : popup.hover_ms;
+  if (now_ms() - hover_ms < 300)
+    return;
+  submenu_open(parent, n);
 }
 
 static void menu_activate_row(int row) {
   const MangobarMenuNode *n = menu_visible_node(popup.menu, row);
   if (!n)
     return;
-  if (n->child_count > 0) {
-    submenu_open(n);
+  if (menu_node_has_children(n)) {
+    submenu_open(NULL, n);
     return;
   }
   if (!n->enabled)
@@ -3287,9 +3311,17 @@ static void menu_activate_row(int row) {
   menu_close();
 }
 
-static void menu_activate_submenu_row(int row) {
-  const MangobarMenuNode *n = menu_node_visible_node(popup.sub_node, row);
-  if (!n || !n->enabled)
+static void menu_activate_submenu_row(MenuSubmenu *submenu, int row) {
+  if (!submenu)
+    return;
+  const MangobarMenuNode *n = menu_node_visible_node(submenu->node, row);
+  if (!n)
+    return;
+  if (menu_node_has_children(n)) {
+    submenu_open(submenu, n);
+    return;
+  }
+  if (!n->enabled)
     return;
   menu_activate(popup.menu, n, (uint32_t)now_ms());
   menu_close();
@@ -3529,7 +3561,7 @@ static void draw_menu_popup(void) {
     if (glyph)
       menu_draw_text(cr, glyph, MENU_PAD_H, y + 2, lr, lg, lb);
     menu_draw_text(cr, label, tx, y + 2, lr, lg, lb);
-    if (n->child_count > 0) {
+    if (menu_node_has_children(n)) {
       PangoLayout *l = pango_cairo_create_layout(cr);
       PangoFontDescription *fd = build_menu_font();
       pango_layout_set_font_description(l, fd);
@@ -3678,7 +3710,7 @@ static void menu_layout_cb(void *data) {
     if (n->label) {
       int tw = pango_text_width(n->label);
       int need = tw + menu_indicator_gap(n) + MENU_PAD_H * 2 +
-                 (n->child_count > 0 ? 20 : 8);
+                 (menu_node_has_children(n) ? 20 : 8);
       if (need > (int)w)
         w = (uint32_t)need;
     }
@@ -3710,54 +3742,74 @@ static void menu_layout_cb(void *data) {
     menu_close();
 }
 
-// ---------- Submenu (side popup) ----------
-static void submenu_destroy_surface(void) {
-  if (touch_state.surface == popup.sub_surface)
+// ---------- Submenus (recursive side popups) ----------
+static void submenu_destroy_tree(MenuSubmenu *submenu) {
+  if (!submenu)
+    return;
+  // Destroy children before their parent xdg surface.
+  submenu_destroy_tree(submenu->next);
+  if (touch_state.active && touch_state.target == TOUCH_TARGET_SUBMENU &&
+      touch_state.surface == submenu->surface)
     touch_state_reset();
-  if (popup.sub_xdg_popup)
-    xdg_popup_destroy(popup.sub_xdg_popup);
-  if (popup.sub_xdg_surface)
-    xdg_surface_destroy(popup.sub_xdg_surface);
-  if (popup.sub_surface)
-    wl_surface_destroy(popup.sub_surface);
-  popup.sub_xdg_popup = NULL;
-  popup.sub_xdg_surface = NULL;
-  popup.sub_surface = NULL;
-  popup.sub_open = false;
-  popup.sub_configured = false;
-  popup.sub_node = NULL;
-  popup.sub_hover = -1;
+  if (submenu->xdg_popup)
+    xdg_popup_destroy(submenu->xdg_popup);
+  if (submenu->xdg_surface)
+    xdg_surface_destroy(submenu->xdg_surface);
+  if (submenu->surface)
+    wl_surface_destroy(submenu->surface);
+  free(submenu);
 }
 
-static void submenu_close(void) {
-  if (!popup.open || !popup.sub_open)
-    return;
-  submenu_destroy_surface();
+static void submenu_close_children(MenuSubmenu *parent) {
+  MenuSubmenu **link = parent ? &parent->next : &popup.submenus;
+  MenuSubmenu *submenu = *link;
+  *link = NULL;
+  if (pointer_submenu) {
+    for (MenuSubmenu *it = submenu; it; it = it->next) {
+      if (pointer_submenu == it) {
+        pointer_submenu = parent;
+        break;
+      }
+    }
+  }
+  submenu_destroy_tree(submenu);
 }
 
-static void draw_submenu(void) {
-  if (!popup.sub_open || !popup.sub_configured || !popup.sub_node)
+static void submenu_close_all(void) { submenu_close_children(NULL); }
+
+static MenuSubmenu *menu_submenu_from_surface(struct wl_surface *surface) {
+  if (!surface)
+    return NULL;
+  for (MenuSubmenu *submenu = popup.submenus; submenu;
+       submenu = submenu->next)
+    if (submenu->surface == surface)
+      return submenu;
+  return NULL;
+}
+
+static void draw_submenu(MenuSubmenu *submenu) {
+  if (!submenu || !submenu->configured || !submenu->node)
     return;
-  int fd = allocate_shm_file(popup.sub_bufsize);
+  int fd = allocate_shm_file(submenu->bufsize);
   if (fd < 0)
     return;
-  uint32_t *data = mmap(NULL, popup.sub_bufsize, PROT_READ | PROT_WRITE,
+  uint32_t *data = mmap(NULL, submenu->bufsize, PROT_READ | PROT_WRITE,
                         MAP_SHARED, fd, 0);
   if (data == MAP_FAILED) {
     close(fd);
     return;
   }
-  struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, popup.sub_bufsize);
+  struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, submenu->bufsize);
   struct wl_buffer *buf = wl_shm_pool_create_buffer(
-      pool, 0, popup.sub_buf_width, popup.sub_buf_height, popup.sub_stride,
+      pool, 0, submenu->buf_width, submenu->buf_height, submenu->stride,
       WL_SHM_FORMAT_ARGB8888);
   wl_buffer_add_listener(buf, &wl_buffer_listener, NULL);
   wl_shm_pool_destroy(pool);
   close(fd);
 
   cairo_surface_t *cs = cairo_image_surface_create_for_data(
-      (unsigned char *)data, CAIRO_FORMAT_ARGB32, popup.sub_buf_width,
-      popup.sub_buf_height, popup.sub_stride);
+      (unsigned char *)data, CAIRO_FORMAT_ARGB32, submenu->buf_width,
+      submenu->buf_height, submenu->stride);
   cairo_t *cr = cairo_create(cs);
   cairo_scale(cr, popup.scale, popup.scale);
   cairo_set_antialias(cr, CAIRO_ANTIALIAS_BEST);
@@ -3802,22 +3854,22 @@ static void draw_submenu(void) {
     hovbg_b = 0.16;
   }
 
-  cairo_rounded_rect(cr, 0, 0, popup.sub_width, popup.sub_height, rad);
+  cairo_rounded_rect(cr, 0, 0, submenu->width, submenu->height, rad);
   cairo_set_source_rgb(cr, bg_r, bg_g, bg_b);
   cairo_fill(cr);
-  cairo_rounded_rect(cr, 0.5, 0.5, popup.sub_width - 1, popup.sub_height - 1,
+  cairo_rounded_rect(cr, 0.5, 0.5, submenu->width - 1, submenu->height - 1,
                      rad);
   cairo_set_source_rgb(cr, bd_r, bd_g, bd_b);
   cairo_set_line_width(cr, 1.0);
   cairo_stroke(cr);
 
-  int vis = menu_node_visible_count(popup.sub_node);
+  int vis = menu_node_visible_count(submenu->node);
   double y = MENU_PAD_V;
   for (int i = 0; i < vis; i++) {
-    const MangobarMenuNode *n = menu_node_visible_node(popup.sub_node, i);
-    bool hov = popup.sub_hover == i;
+    const MangobarMenuNode *n = menu_node_visible_node(submenu->node, i);
+    bool hov = submenu->hover == i;
     if (hov) {
-      cairo_rounded_rect(cr, 1, y, popup.sub_width - 2, popup.item_h, rad - 2);
+      cairo_rounded_rect(cr, 1, y, submenu->width - 2, popup.item_h, rad - 2);
       cairo_set_source_rgb(cr, hovbg_r, hovbg_g, hovbg_b);
       cairo_fill(cr);
     }
@@ -3836,47 +3888,65 @@ static void draw_submenu(void) {
     if (glyph)
       menu_draw_text(cr, glyph, MENU_PAD_H, y + 2, lr, lg, lb);
     menu_draw_text(cr, label, tx, y + 2, lr, lg, lb);
+    if (menu_node_has_children(n)) {
+      PangoLayout *l = pango_cairo_create_layout(cr);
+      PangoFontDescription *fd = build_menu_font();
+      pango_layout_set_font_description(l, fd);
+      pango_font_description_free(fd);
+      pango_layout_set_text(l, label, -1);
+      int tw, th;
+      pango_layout_get_pixel_size(l, &tw, &th);
+      g_object_unref(l);
+      menu_draw_text(cr, "▶", tx + tw + 8, y + 2, lr, lg, lb);
+    }
     y += popup.item_h;
   }
 
   cairo_destroy(cr);
   cairo_surface_destroy(cs);
-  munmap(data, popup.sub_bufsize);
+  munmap(data, submenu->bufsize);
 
-  wl_surface_attach(popup.sub_surface, buf, 0, 0);
-  wl_surface_damage_buffer(popup.sub_surface, 0, 0, popup.sub_buf_width,
-                           popup.sub_buf_height);
-  wl_surface_commit(popup.sub_surface);
+  wl_surface_attach(submenu->surface, buf, 0, 0);
+  wl_surface_damage_buffer(submenu->surface, 0, 0, submenu->buf_width,
+                           submenu->buf_height);
+  wl_surface_commit(submenu->surface);
 }
 
 static void submenu_popup_configure(void *data, struct xdg_popup *xdg_popup,
                                     int32_t x, int32_t y, int32_t w, int32_t h) {
-  if (!popup.sub_open || popup.sub_xdg_popup != xdg_popup)
+  MenuSubmenu *submenu = data;
+  if (!popup.open || submenu->xdg_popup != xdg_popup)
     return;
   if (w > 0)
-    popup.sub_width = (uint32_t)w;
+    submenu->width = (uint32_t)w;
   if (h > 0)
-    popup.sub_height = (uint32_t)h;
+    submenu->height = (uint32_t)h;
 }
 
 static void submenu_surface_configure(void *data,
                                       struct xdg_surface *surface,
                                       uint32_t serial) {
   xdg_surface_ack_configure(surface, serial);
-  if (!popup.sub_open || popup.sub_xdg_surface != surface)
+  MenuSubmenu *submenu = data;
+  if (!popup.open || submenu->xdg_surface != surface)
     return;
   uint32_t s = popup.scale > 0 ? (uint32_t)popup.scale : 1;
-  popup.sub_buf_width = popup.sub_width * s;
-  popup.sub_buf_height = popup.sub_height * s;
-  popup.sub_stride = popup.sub_buf_width * 4;
-  popup.sub_bufsize = popup.sub_stride * popup.sub_buf_height;
-  popup.sub_configured = true;
-  draw_submenu();
+  submenu->buf_width = submenu->width * s;
+  submenu->buf_height = submenu->height * s;
+  submenu->stride = submenu->buf_width * 4;
+  submenu->bufsize = submenu->stride * submenu->buf_height;
+  submenu->configured = true;
+  draw_submenu(submenu);
 }
 
 static void submenu_popup_done(void *data, struct xdg_popup *xdg_popup) {
-  if (popup.sub_open && popup.sub_xdg_popup == xdg_popup)
-    submenu_destroy_surface();
+  MenuSubmenu *submenu = data;
+  if (!popup.open || submenu->xdg_popup != xdg_popup)
+    return;
+  MenuSubmenu **link =
+      submenu->parent ? &submenu->parent->next : &popup.submenus;
+  if (*link == submenu)
+    submenu_close_children(submenu->parent);
 }
 
 static const struct xdg_popup_listener submenu_popup_listener = {
@@ -3888,12 +3958,13 @@ static const struct xdg_surface_listener submenu_surface_listener = {
     .configure = submenu_surface_configure,
 };
 
-static void submenu_open(const MangobarMenuNode *node) {
-  if (!popup.open || !popup.xdg_popup || !node || node->child_count == 0)
+static void submenu_open(MenuSubmenu *parent, const MangobarMenuNode *node) {
+  if (!popup.open || !popup.xdg_popup || !node ||
+      !menu_node_has_children(node))
     return;
-  if (popup.sub_open && popup.sub_node == node)
+  MenuSubmenu *existing = parent ? parent->next : popup.submenus;
+  if (existing && existing->node == node)
     return;
-  submenu_destroy_surface();
 
   int vis = menu_node_visible_count(node);
   if (vis <= 0)
@@ -3903,18 +3974,34 @@ static void submenu_open(const MangobarMenuNode *node) {
     const MangobarMenuNode *n = menu_node_visible_node(node, i);
     if (n && n->label) {
       int tw = pango_text_width(n->label);
-      int need = tw + menu_indicator_gap(n) + MENU_PAD_H * 2 + 8;
+      int need = tw + menu_indicator_gap(n) + MENU_PAD_H * 2 +
+                 (menu_node_has_children(n) ? 20 : 8);
       if (need > (int)w)
         w = (uint32_t)need;
     }
   }
   uint32_t h = (uint32_t)vis * popup.item_h + MENU_PAD_V * 2;
 
-  int ml = popup.margin_left + (int)popup.width + 4;
-  int mt = popup.margin_top + MENU_PAD_V +
-           (popup.hover >= 0 ? popup.hover : 0) * popup.item_h;
-  if (popup.out_w > 0 && ml + (int)w > popup.out_w) {
-    ml = popup.margin_left - (int)w - 4;
+  int parent_left = parent ? parent->margin_left : popup.margin_left;
+  int parent_top = parent ? parent->margin_top : popup.margin_top;
+  uint32_t parent_width = parent ? parent->width : popup.width;
+  int parent_row = parent ? parent->hover : popup.hover;
+  struct xdg_surface *parent_surface =
+      parent ? parent->xdg_surface : popup.xdg_surface;
+
+  bool opens_left =
+      parent ? parent->opens_left
+             : popup.out_w > 0 &&
+                   parent_left + (int)parent_width + 4 + (int)w >
+                       popup.out_w;
+  int ml =
+      opens_left ? parent_left - (int)w - 4
+                 : parent_left + (int)parent_width + 4;
+  int mt = parent_top + MENU_PAD_V +
+           (parent_row >= 0 ? parent_row : 0) * popup.item_h;
+  if (popup.out_w > 0) {
+    if (ml + (int)w > popup.out_w)
+      ml = popup.out_w - (int)w;
     if (ml < 0)
       ml = 0;
   }
@@ -3925,27 +4012,41 @@ static void submenu_open(const MangobarMenuNode *node) {
   }
 
   struct xdg_positioner *positioner =
-      menu_positioner(ml - popup.margin_left, mt - popup.margin_top, w, h);
+      menu_positioner(ml - parent_left, mt - parent_top, w, h);
   if (!positioner)
     return;
 
-  popup.sub_node = node;
-  popup.sub_hover = -1;
-  popup.sub_width = w;
-  popup.sub_height = h;
-  popup.sub_configured = false;
-  popup.sub_surface = wl_compositor_create_surface(compositor);
-  wl_surface_set_buffer_scale(popup.sub_surface, popup.scale);
-  popup.sub_xdg_surface =
-      xdg_wm_base_get_xdg_surface(xdg_wm_base, popup.sub_surface);
-  xdg_surface_add_listener(popup.sub_xdg_surface, &submenu_surface_listener,
-                           NULL);
-  popup.sub_xdg_popup = xdg_surface_get_popup(
-      popup.sub_xdg_surface, popup.xdg_surface, positioner);
-  xdg_popup_add_listener(popup.sub_xdg_popup, &submenu_popup_listener, NULL);
-  popup.sub_open = true;
+  MenuSubmenu *submenu = calloc(1, sizeof(*submenu));
+  if (!submenu) {
+    xdg_positioner_destroy(positioner);
+    return;
+  }
+
+  submenu_close_children(parent);
+  submenu->parent = parent;
+  submenu->node = node;
+  submenu->hover = -1;
+  submenu->width = w;
+  submenu->height = h;
+  submenu->margin_left = ml;
+  submenu->margin_top = mt;
+  submenu->opens_left = opens_left;
+  if (parent)
+    parent->next = submenu;
+  else
+    popup.submenus = submenu;
+
+  submenu->surface = wl_compositor_create_surface(compositor);
+  wl_surface_set_buffer_scale(submenu->surface, popup.scale);
+  submenu->xdg_surface =
+      xdg_wm_base_get_xdg_surface(xdg_wm_base, submenu->surface);
+  xdg_surface_add_listener(submenu->xdg_surface, &submenu_surface_listener,
+                           submenu);
+  submenu->xdg_popup = xdg_surface_get_popup(
+      submenu->xdg_surface, parent_surface, positioner);
+  xdg_popup_add_listener(submenu->xdg_popup, &submenu_popup_listener, submenu);
   xdg_positioner_destroy(positioner);
-  wl_surface_commit(popup.sub_surface);
+  wl_surface_commit(submenu->surface);
 }
 
 static void menu_open(Bar *bar, MangobarTrayItem *item, double lx, double ly,
@@ -4007,14 +4108,13 @@ static void wl_pointer_enter(void *data, struct wl_pointer *wl_pointer,
   if (popup.open) {
     if (surface == popup.surface) {
       popup_pointer = true;
-      pointer_on_sub = false;
+      pointer_submenu = NULL;
       popup.outside_since = 0;
       update_menu_hover(pointer_y);
-    } else if (popup.sub_open && surface == popup.sub_surface) {
+    } else if ((pointer_submenu = menu_submenu_from_surface(surface))) {
       popup_pointer = true;
-      pointer_on_sub = true;
       popup.outside_since = 0;
-      update_submenu_hover(pointer_y);
+      update_submenu_hover(pointer_submenu, pointer_y);
     } else {
       // Moving to the bar keeps it open; other windows count as outside
       bool is_bar = false;
@@ -4025,7 +4125,7 @@ static void wl_pointer_enter(void *data, struct wl_pointer *wl_pointer,
       }
       if (is_bar) {
         popup_pointer = false;
-        pointer_on_sub = false;
+        pointer_submenu = NULL;
         popup.outside_since = 0;
       } else {
         menu_close();
@@ -4033,7 +4133,7 @@ static void wl_pointer_enter(void *data, struct wl_pointer *wl_pointer,
     }
   } else {
     popup_pointer = false;
-    pointer_on_sub = false;
+    pointer_submenu = NULL;
   }
   Bar *b;
   wl_list_for_each(b, &bar_list, link) if (b->wl_surface == surface) {
@@ -4051,7 +4151,7 @@ static void wl_pointer_leave(void *data, struct wl_pointer *wl_pointer,
     // Pointer left our surfaces; close after the outside threshold.
     popup.outside_since = now_ms();
     popup_pointer = false;
-    pointer_on_sub = false;
+    pointer_submenu = NULL;
   }
   // Scrolling state only makes sense while the pointer is on the bar. Drop
   // any unconsumed distance so re-entering cannot fire stale scroll actions.
@@ -4085,8 +4185,8 @@ static void wl_pointer_motion(void *data, struct wl_pointer *wl_pointer,
       pointer_bar->redraw = true;
     }
   }
-  if (popup_pointer && pointer_on_sub) {
-    update_submenu_hover(pointer_y);
+  if (popup_pointer && pointer_submenu) {
+    update_submenu_hover(pointer_submenu, pointer_y);
   } else if (popup_pointer) {
     update_menu_hover(pointer_y);
   }
@@ -4101,8 +4201,8 @@ static void wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
           pointer_x, pointer_y, pointer_bar ? pointer_bar->name : "-",
           popup.open);
   if (popup.open) {
-    if (popup_pointer && pointer_on_sub && popup.sub_open) {
-      menu_activate_submenu_row(popup.sub_hover);
+    if (popup_pointer && pointer_submenu) {
+      menu_activate_submenu_row(pointer_submenu, pointer_submenu->hover);
     } else if (popup_pointer) {
       menu_activate_row(popup.hover);
     } else {
@@ -4241,7 +4341,7 @@ static TouchTarget touch_target_at(struct wl_surface *surface, Bar **bar) {
   if (popup.open) {
     if (surface == popup.surface)
       return TOUCH_TARGET_MENU;
-    if (popup.sub_open && surface == popup.sub_surface)
+    if (menu_submenu_from_surface(surface))
       return TOUCH_TARGET_SUBMENU;
   }
   *bar = bar_for_surface(surface);
@@ -4267,11 +4367,14 @@ static void touch_activate_tap(void) {
     }
     break;
   case TOUCH_TARGET_SUBMENU:
-    if (popup.open && popup.sub_open &&
-        touch_state.surface == popup.sub_surface) {
-      update_submenu_hover(touch_state.last_y);
-      if (popup.sub_hover >= 0)
-        menu_activate_submenu_row(popup.sub_hover);
+    if (popup.open) {
+      MenuSubmenu *submenu =
+          menu_submenu_from_surface(touch_state.surface);
+      if (submenu) {
+        update_submenu_hover(submenu, touch_state.last_y);
+        if (submenu->hover >= 0)
+          menu_activate_submenu_row(submenu, submenu->hover);
+      }
     }
     break;
   case TOUCH_TARGET_NONE:
@@ -4306,8 +4409,11 @@ static void wl_touch_down(void *data, struct wl_touch *wl_touch,
           bar ? bar->name : "-", target);
   if (target == TOUCH_TARGET_MENU)
     update_menu_hover(y);
-  else if (target == TOUCH_TARGET_SUBMENU)
-    update_submenu_hover(y);
+  else if (target == TOUCH_TARGET_SUBMENU) {
+    MenuSubmenu *submenu = menu_submenu_from_surface(surface);
+    if (submenu)
+      update_submenu_hover(submenu, y);
+  }
 }
 
 static void wl_touch_up(void *data, struct wl_touch *wl_touch,
@@ -4339,8 +4445,12 @@ static void wl_touch_motion(void *data, struct wl_touch *wl_touch,
   }
   if (touch_state.target == TOUCH_TARGET_MENU)
     update_menu_hover(y);
-  else if (touch_state.target == TOUCH_TARGET_SUBMENU)
-    update_submenu_hover(y);
+  else if (touch_state.target == TOUCH_TARGET_SUBMENU) {
+    MenuSubmenu *submenu =
+        menu_submenu_from_surface(touch_state.surface);
+    if (submenu)
+      update_submenu_hover(submenu, y);
+  }
 }
 
 static void wl_touch_frame(void *data, struct wl_touch *wl_touch) {
