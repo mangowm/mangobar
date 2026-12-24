@@ -125,6 +125,26 @@ static void cfg_icons(cJSON *obj, const char *key, char icons[][16],
   }
 }
 
+static void cfg_paths(cJSON *obj, const char *key, char paths[][512],
+                      int *count, int max) {
+  *count = 0;
+  cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
+  if (cJSON_IsString(v)) {
+    if (*count < max)
+      snprintf(paths[(*count)++], 512, "%s", v->valuestring);
+    return;
+  }
+  if (!cJSON_IsArray(v))
+    return;
+  cJSON *item;
+  cJSON_ArrayForEach(item, v) {
+    if (*count >= max)
+      break;
+    if (cJSON_IsString(item))
+      snprintf(paths[(*count)++], 512, "%s", item->valuestring);
+  }
+}
+
 static int module_id(const char *name) {
   if (!name)
     return M_NONE;
@@ -140,6 +160,8 @@ static int module_id(const char *name) {
     return M_CPU;
   if (strcmp(name, "memory") == 0)
     return M_MEM;
+  if (strcmp(name, "temperature") == 0)
+    return M_TEMPERATURE;
   if (strcmp(name, "backlight") == 0)
     return M_BRIGHTNESS;
   if (strcmp(name, "pulseaudio") == 0)
@@ -183,6 +205,8 @@ static const char *module_internal_name(const char *name) {
     return "clock";
   if (strcmp(name, "memory") == 0)
     return "mem";
+  if (strcmp(name, "temperature") == 0)
+    return "temperature";
   if (strcmp(name, "backlight") == 0)
     return "brightness";
   if (strcmp(name, "pulseaudio") == 0)
@@ -601,6 +625,38 @@ static void parse_module_configs(cJSON *root) {
     set_action_smooth_threshold("mem", m);
   }
 
+  m = cJSON_GetObjectItemCaseSensitive(root, "temperature");
+  if (cJSON_IsObject(m)) {
+    MangoTemperatureCfg *tc = &parse_target->temperature;
+    cfg_str(m, "format", tc->fmt, sizeof(tc->fmt));
+    cfg_str(m, "format-warning", tc->fmt_warning,
+            sizeof(tc->fmt_warning));
+    cfg_str(m, "format-critical", tc->fmt_critical,
+            sizeof(tc->fmt_critical));
+    cfg_paths(m, "hwmon-path", tc->hwmon_paths, &tc->hwmon_path_count,
+              MANGOBAR_MAX_TEMPERATURE_PATHS);
+    cfg_str(m, "hwmon-path-abs", tc->hwmon_path_abs,
+            sizeof(tc->hwmon_path_abs));
+    cfg_str(m, "hwmon-name", tc->hwmon_name, sizeof(tc->hwmon_name));
+    cfg_str(m, "hwmon-by-name", tc->hwmon_by_name,
+            sizeof(tc->hwmon_by_name));
+    cfg_str(m, "input-filename", tc->input_filename,
+            sizeof(tc->input_filename));
+    tc->thermal_zone = cfg_int(m, "thermal-zone", tc->thermal_zone);
+    tc->interval = cfg_int(m, "interval", tc->interval);
+    tc->warning_threshold =
+        cfg_int(m, "warning-threshold", tc->warning_threshold);
+    tc->critical_threshold =
+        cfg_int(m, "critical-threshold", tc->critical_threshold);
+    if (cJSON_GetObjectItemCaseSensitive(m, "icons"))
+      cfg_icons(m, "icons", tc->icons, &tc->icon_count, MANGOBAR_MAX_ICONS);
+    else
+      cfg_icons(m, "format-icons", tc->icons, &tc->icon_count,
+                MANGOBAR_MAX_ICONS);
+    cfg_alt(m, "temperature");
+    set_module_actions(m, "temperature");
+  }
+
   m = cJSON_GetObjectItemCaseSensitive(root, "backlight");
   if (cJSON_IsObject(m)) {
     cfg_str(m, "format", parse_target->brightness_fmt,
@@ -786,6 +842,14 @@ static void defaults_into(MangoConfig *cfg) {
   snprintf(cfg->title_format, sizeof(cfg->title_format), "%s", "{}");
   snprintf(cfg->cpu_format, sizeof(cfg->cpu_format), "%s", "CPU:{}%");
   snprintf(cfg->mem_format, sizeof(cfg->mem_format), "%s", "MEM:{}%");
+  MangoTemperatureCfg *tc = &cfg->temperature;
+  tc->thermal_zone = -1;
+  tc->interval = 0;
+  tc->warning_threshold = -1;
+  tc->critical_threshold = -1;
+  snprintf(tc->input_filename, sizeof(tc->input_filename), "%s",
+           "temp1_input");
+  snprintf(tc->fmt, sizeof(tc->fmt), "%s", "{temperatureC}°C");
   snprintf(cfg->clock_time_format, sizeof(cfg->clock_time_format), "%s",
            "%H:%M");
   snprintf(cfg->clock_date_format, sizeof(cfg->clock_date_format), "%s",
@@ -856,6 +920,7 @@ static void defaults_into(MangoConfig *cfg) {
   cfg->right_order[cfg->right_count++] = M_TRAY;
   cfg->right_order[cfg->right_count++] = M_CPU;
   cfg->right_order[cfg->right_count++] = M_MEM;
+  cfg->right_order[cfg->right_count++] = M_TEMPERATURE;
   cfg->right_order[cfg->right_count++] = M_BRIGHTNESS;
   cfg->right_order[cfg->right_count++] = M_VOLUME;
   cfg->right_order[cfg->right_count++] = M_CLOCK_TIME;

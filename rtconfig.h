@@ -15,6 +15,7 @@
 #define MANGOBAR_MAX_LENS 128
 #define MANGOBAR_MAX_CONFIGS 64
 #define MANGOBAR_MAX_OUTPUT_NAMES 64
+#define MANGOBAR_MAX_TEMPERATURE_PATHS 16
 
 enum MangoModule {
   M_NONE = 0,
@@ -24,6 +25,7 @@ enum MangoModule {
   M_TRAY,
   M_CPU,
   M_MEM,
+  M_TEMPERATURE,
   M_BRIGHTNESS,
   M_VOLUME,
   M_CLOCK_TIME,
@@ -84,6 +86,24 @@ typedef struct {
 } MangoMaxLen;
 
 typedef struct {
+  char hwmon_paths[MANGOBAR_MAX_TEMPERATURE_PATHS][512];
+  int hwmon_path_count;
+  char hwmon_path_abs[512];
+  char hwmon_name[128];    // exact /sys/class/hwmon/*/name match
+  char hwmon_by_name[128]; // substring /sys/class/hwmon/*/name match
+  char input_filename[64]; // file inside an hwmon directory
+  int thermal_zone;        // -1 = automatic, >= 0 = thermal_zoneN
+  int interval;            // seconds; 0 = use sys_interval
+  char fmt[128];
+  char fmt_warning[128];
+  char fmt_critical[128];
+  int warning_threshold;  // Celsius; -1 = disabled
+  int critical_threshold; // Celsius; -1 = disabled
+  char icons[MANGOBAR_MAX_ICONS][16];
+  int icon_count;
+} MangoTemperatureCfg;
+
+typedef struct {
   int bar_height;
   int buffer_scale;
   int radius_default;
@@ -116,6 +136,7 @@ typedef struct {
   char title_format[128];
   char cpu_format[64];
   char mem_format[64];
+  MangoTemperatureCfg temperature;
   char clock_time_format[128];
   char clock_date_format[128];
   char keymode_format[64];

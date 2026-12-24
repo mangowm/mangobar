@@ -81,6 +81,11 @@ Style style_resolve(const StyleSheet *ss, const char *module, const char *state)
 Style style_resolve_module_only(const StyleSheet *ss, const char *module,
                                 const char *state);
 
+// Resolve only #module.state, without applying "*" or the unsuffixed #module
+// base. Used to overlay an explicit state onto a module's built-in fallback.
+Style style_resolve_state_only(const StyleSheet *ss, const char *module,
+                               const char *state);
+
 // Overlay `over` on top of `base`: fields set in `over` replace base values.
 Style style_overlay(const Style *base, const Style *over);
 

@@ -86,6 +86,9 @@ static const uint32_t cpu_fg_color_hex = 0xC68A93FF;
 static const uint32_t cpu_bg_color_hex = 0x201B14FF;
 static const uint32_t mem_fg_color_hex = 0xC68A93FF;
 static const uint32_t mem_bg_color_hex = 0x201B14FF;
+static const uint32_t temperature_fg_color_hex = 0x1B1A1AFF;
+static const uint32_t temperature_bg_color_hex = 0x89A875FF;
+static const uint32_t temperature_alert_bg_color_hex = 0xFB4934FF;
 static const uint32_t brightness_fg_color_hex = 0xC68A93FF;
 static const uint32_t brightness_bg_color_hex = 0x201B14FF;
 static const uint32_t volume_fg_color_hex = 0xC68A93FF;
@@ -248,6 +251,8 @@ typedef struct {
   ModuleStyle st_tags_hover_scratch;
   Style st_tag_hover_css;
   ModuleStyle st_layout, st_title, st_clock, st_clock_date, st_cpu, st_mem;
+  ModuleStyle st_temperature, st_temperature_warning,
+      st_temperature_critical;
   ModuleStyle st_network, st_network_connected, st_network_wifi;
   ModuleStyle st_network_ethernet, st_network_disconnected;
   ModuleStyle st_hide_clients, st_battery;
@@ -260,6 +265,10 @@ typedef struct {
   uint32_t bar_left, bar_right;
   char brightness_dev[64];
   bool brightness_dev_init;
+  int temperature_c, temperature_milli;
+  bool temperature_present;
+  bool temperature_resolved;
+  char temperature_path[1024];
   MangoConfigProfile *profile;
 } ProfileRuntime;
 
@@ -336,6 +345,20 @@ static void format_int(const char *fmt, int value, const char *icon, char *out,
   format_value(fmt, tmp, icon, out, outsz);
 }
 
+static void format_temperature(const char *fmt, int celsius, int fahrenheit,
+                               int kelvin, const char *icon, char *out,
+                               size_t outsz) {
+  char c[16], f[16], k[16];
+  snprintf(c, sizeof(c), "%d", celsius);
+  snprintf(f, sizeof(f), "%d", fahrenheit);
+  snprintf(k, sizeof(k), "%d", kelvin);
+  // Keep the long replacement names before "{}" and "{icon}".
+  const FmtArg args[] = {{"{temperatureC}", c}, {"{temperatureF}", f},
+                         {"{temperatureK}", k}, {"{}", c},
+                         {"{icon}", icon}};
+  format_expand(fmt, args, LENGTH(args), out, outsz);
+}
+
 // Battery format: {percent}, {icon}, {status} and {ac} (plug icon)
 static void format_battery(const char *fmt, int percent, const char *status,
                            const char *icon, const char *ac, char *out,
@@ -360,6 +383,32 @@ static const char *level_icon(const char icons[][16], int count, int pct) {
   if (idx < 0)
     idx = 0;
   return icons[idx];
+}
+
+// Temperature icons range from coolest to hottest. The critical threshold is
+// used as the upper end when configured, matching Waybar's behavior.
+static const char *temperature_icon(const char icons[][16], int count,
+                                    int celsius, int critical_threshold) {
+  if (count <= 0)
+    return "";
+  int max = critical_threshold > 0 ? critical_threshold : 100;
+  int divisor = max / count;
+  if (divisor < 1)
+    divisor = 1;
+  int idx = celsius / divisor;
+  if (idx < 0)
+    idx = 0;
+  if (idx >= count)
+    idx = count - 1;
+  return icons[idx];
+}
+
+static int temperature_fahrenheit(int milli_celsius) {
+  return (int)lround(milli_celsius / 1000.0 * 1.8 + 32.0);
+}
+
+static int temperature_kelvin(int milli_celsius) {
+  return (int)lround(milli_celsius / 1000.0 + 273.15);
 }
 
 // Volume format: {volume}/{percent}/{icon} plus {bt} (bluetooth sink)
@@ -1399,6 +1448,45 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
                256);
     ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_mem, .module = "mem",
                               .tag = -1};
+    break;
+  case M_TEMPERATURE:
+    {
+      if (!g_rt->temperature_present) {
+        dst = texts[(*text_n)++];
+        snprintf(dst, 256, "%s", "unknown");
+        ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_temperature,
+                                  .module = "temperature", .tag = -1};
+        break;
+      }
+      const MangoTemperatureCfg *tc = &g_cfg.temperature;
+      bool critical = tc->critical_threshold >= 0 &&
+                      g_rt->temperature_c >= tc->critical_threshold;
+      bool warning = tc->warning_threshold >= 0 &&
+                     g_rt->temperature_c >= tc->warning_threshold;
+      const char *fmt = module_fmt("temperature", tc->fmt, bar);
+      ModuleStyle *st = &g_rt->st_temperature;
+      if (critical) {
+        if (tc->fmt_critical[0])
+          fmt = tc->fmt_critical;
+        st = &g_rt->st_temperature_critical;
+      } else if (warning) {
+        if (tc->fmt_warning[0])
+          fmt = tc->fmt_warning;
+        st = &g_rt->st_temperature_warning;
+      }
+      int fahrenheit = temperature_fahrenheit(g_rt->temperature_milli);
+      int kelvin = temperature_kelvin(g_rt->temperature_milli);
+      const char *ticon =
+          temperature_icon(tc->icons, tc->icon_count, g_rt->temperature_c,
+                           tc->critical_threshold);
+      dst = texts[(*text_n)++];
+      format_temperature(fmt, g_rt->temperature_c, fahrenheit, kelvin, ticon,
+                         dst, 256);
+      if (!dst[0])
+        break;
+      ents[n++] = (ModuleEntry){.text = dst, .st = st,
+                                .module = "temperature", .tag = -1};
+    }
     break;
   case M_BRIGHTNESS:
     {
@@ -5451,6 +5539,200 @@ static void update_mem(void) {
   }
 }
 
+// sysfs exposes temperatures in millidegrees Celsius.
+static bool read_temperature_file(const char *path, int *milli_celsius) {
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return false;
+  char buf[64];
+  bool ok = fgets(buf, sizeof(buf), f) != NULL;
+  fclose(f);
+  if (!ok)
+    return false;
+  char *end = NULL;
+  errno = 0;
+  long value = strtol(buf, &end, 10);
+  if (errno || end == buf)
+    return false;
+  while (*end && isspace((unsigned char)*end))
+    end++;
+  if (*end || value < -273150 || value > 1000000)
+    return false;
+  *milli_celsius = (int)value;
+  return true;
+}
+
+static void read_sysfs_name(const char *path, char *name, size_t namesz) {
+  name[0] = '\0';
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return;
+  if (fgets(name, (int)namesz, f)) {
+    size_t n = strlen(name);
+    while (n > 0 && isspace((unsigned char)name[n - 1]))
+      name[--n] = '\0';
+  } else {
+    name[0] = '\0';
+  }
+  fclose(f);
+}
+
+static bool find_hwmon_by_name(const char *needle, bool substring,
+                               const char *input, char *used_path,
+                               size_t used_sz, int *milli_celsius) {
+  if (!needle || !*needle || !input || !*input)
+    return false;
+  DIR *dir = opendir("/sys/class/hwmon");
+  if (!dir)
+    return false;
+  bool found = false;
+  struct dirent *entry;
+  while ((entry = readdir(dir))) {
+    if (entry->d_name[0] == '.')
+      continue;
+    char name_path[512], name[128];
+    snprintf(name_path, sizeof(name_path), "/sys/class/hwmon/%s/name",
+             entry->d_name);
+    read_sysfs_name(name_path, name, sizeof(name));
+    bool match = substring ? strstr(name, needle) != NULL
+                           : strcmp(name, needle) == 0;
+    if (!match)
+      continue;
+    char path[512];
+    snprintf(path, sizeof(path), "/sys/class/hwmon/%s/%s", entry->d_name,
+             input);
+    if (!read_temperature_file(path, milli_celsius))
+      continue;
+    snprintf(used_path, used_sz, "%s", path);
+    found = true;
+    break;
+  }
+  closedir(dir);
+  return found;
+}
+
+static bool find_hwmon_in_abs(const char *parent, const char *input,
+                              char *used_path, size_t used_sz,
+                              int *milli_celsius) {
+  if (!parent || !*parent || !input || !*input)
+    return false;
+  DIR *dir = opendir(parent);
+  if (!dir)
+    return false;
+  bool found = false;
+  struct dirent *entry;
+  while ((entry = readdir(dir))) {
+    if (strncmp(entry->d_name, "hwmon", 5) != 0)
+      continue;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s/%s", parent, entry->d_name, input);
+    if (!read_temperature_file(path, milli_celsius))
+      continue;
+    snprintf(used_path, used_sz, "%s", path);
+    found = true;
+    break;
+  }
+  closedir(dir);
+  return found;
+}
+
+static bool resolve_temperature(const MangoTemperatureCfg *tc,
+                                char *used_path, size_t used_sz,
+                                int *milli_celsius) {
+  const char *input =
+      tc->input_filename[0] ? tc->input_filename : "temp1_input";
+
+  // Explicit selectors are honored strictly: if the requested device is not
+  // available, do not silently show an unrelated sensor.
+  if (tc->hwmon_by_name[0])
+    return find_hwmon_by_name(tc->hwmon_by_name, true, input, used_path,
+                              used_sz, milli_celsius);
+  if (tc->hwmon_path_count > 0) {
+    for (int i = 0; i < tc->hwmon_path_count; i++)
+      if (read_temperature_file(tc->hwmon_paths[i], milli_celsius)) {
+        snprintf(used_path, used_sz, "%s", tc->hwmon_paths[i]);
+        return true;
+      }
+    return false;
+  }
+  if (tc->hwmon_path_abs[0])
+    return find_hwmon_in_abs(tc->hwmon_path_abs, input, used_path, used_sz,
+                             milli_celsius);
+  if (tc->hwmon_name[0])
+    return find_hwmon_by_name(tc->hwmon_name, false, input, used_path, used_sz,
+                              milli_celsius);
+  // Default to thermal_zone0 when no explicit selector is set.
+  int zone = tc->thermal_zone >= 0 ? tc->thermal_zone : 0;
+  char path[512];
+  snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/temp", zone);
+  if (!read_temperature_file(path, milli_celsius))
+    return false;
+  snprintf(used_path, used_sz, "%s", path);
+  return true;
+}
+
+static bool profile_has_active_bar(const MangoConfigProfile *profile);
+
+static bool config_uses_module(const MangoConfig *cfg, int module) {
+  for (int i = 0; i < cfg->left_count; i++)
+    if (cfg->left_order[i] == module)
+      return true;
+  for (int i = 0; i < cfg->center_count; i++)
+    if (cfg->center_order[i] == module)
+      return true;
+  for (int i = 0; i < cfg->right_count; i++)
+    if (cfg->right_order[i] == module)
+      return true;
+  return false;
+}
+
+// Returns true when the visible temperature state changed. Readings are
+// resolved once and cached per profile, so multiple outputs do not repeat
+// discovery and polling only opens the cached input path.
+static bool update_temperature(void) {
+  bool changed = false;
+
+  for (size_t i = 0; i < g_config_set.count; i++) {
+    MangoConfigProfile *profile = &g_config_set.profiles[i];
+    ProfileRuntime *rt = &g_runtimes[i];
+    if (!profile_has_active_bar(profile) ||
+        !config_uses_module(&profile->config, M_TEMPERATURE))
+      continue;
+
+    const MangoTemperatureCfg *tc = &profile->config.temperature;
+    bool was_present = rt->temperature_present;
+    int was_celsius = rt->temperature_c;
+    int was_milli = rt->temperature_milli;
+    int milli = 0;
+    bool ok = false;
+
+    if (!rt->temperature_resolved) {
+      ok = resolve_temperature(tc, rt->temperature_path,
+                               sizeof(rt->temperature_path), &milli);
+      rt->temperature_resolved = true;
+    } else if (rt->temperature_path[0]) {
+      ok = read_temperature_file(rt->temperature_path, &milli);
+    }
+
+    if (!ok) {
+      rt->temperature_present = false;
+    } else {
+      rt->temperature_milli = milli;
+      rt->temperature_c = (int)lround(milli / 1000.0);
+      rt->temperature_present = true;
+    }
+    if (rt->temperature_present != was_present ||
+        (rt->temperature_present &&
+         (rt->temperature_c != was_celsius ||
+          temperature_fahrenheit(rt->temperature_milli) !=
+              temperature_fahrenheit(was_milli) ||
+          temperature_kelvin(rt->temperature_milli) !=
+              temperature_kelvin(was_milli))))
+      changed = true;
+  }
+  return changed;
+}
+
 static void update_clock(void) {
   time_t now = time(NULL);
   struct tm *tm = localtime(&now);
@@ -5464,6 +5746,7 @@ static void update_clock(void) {
 static void update_system_info(void) {
   update_cpu();
   update_mem();
+  update_temperature();
   update_brightness();
   update_volume();
   update_battery();
@@ -5737,7 +6020,7 @@ static void event_loop() {
       wl_list_for_each(b, &bar_list, link) b->redraw = true;
     }
     static time_t last_sec;
-    static time_t last_cpu_sec, last_mem_sec, last_net_sec;
+    static time_t last_cpu_sec, last_mem_sec, last_temp_sec, last_net_sec;
     static time_t last_tray_refresh;
     time_t sec = time(NULL);
     // Auto-reconnect the watch connection if it drops
@@ -5772,6 +6055,12 @@ static void event_loop() {
         last_mem_sec = sec;
         update_mem();
         sys_changed = true;
+      }
+      if (sec - last_temp_sec >=
+          effective_interval(poll_cfg->temperature.interval)) {
+        last_temp_sec = sec;
+        if (update_temperature())
+          sys_changed = true;
       }
       if (sec - last_net_sec >= effective_interval(poll_cfg->net_interval)) {
         last_net_sec = sec;
@@ -5852,7 +6141,9 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   ModuleStyle *all[] = {&rt->st_tags[0], &rt->st_tags[1], &rt->st_tags[2],
                         &rt->st_tags[3], &rt->st_tags[4], &rt->st_layout,
                         &rt->st_title,   &rt->st_clock,   &rt->st_clock_date, &rt->st_cpu,
-                        &rt->st_mem,     &rt->st_brightness, &rt->st_volume,
+                        &rt->st_mem,     &rt->st_temperature,
+                        &rt->st_temperature_warning,
+                        &rt->st_temperature_critical, &rt->st_brightness, &rt->st_volume,
                         &rt->st_keymode, &rt->st_keyboardlayout, &rt->st_network,
                         &rt->st_hide_clients, &rt->st_battery, &rt->st_overview,
                         &rt->st_separator, &rt->st_tray, &rt->st_bar, &rt->st_bar_sel};
@@ -5890,6 +6181,14 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   hex_to_pixman(cpu_bg_color_hex, &rt->st_cpu.bg);
   hex_to_pixman(mem_fg_color_hex, &rt->st_mem.fg);
   hex_to_pixman(mem_bg_color_hex, &rt->st_mem.bg);
+  hex_to_pixman(temperature_fg_color_hex, &rt->st_temperature.fg);
+  hex_to_pixman(temperature_bg_color_hex, &rt->st_temperature.bg);
+  rt->st_temperature_warning = rt->st_temperature;
+  rt->st_temperature_critical = rt->st_temperature;
+  hex_to_pixman(temperature_alert_bg_color_hex,
+                &rt->st_temperature_warning.bg);
+  hex_to_pixman(temperature_alert_bg_color_hex,
+                &rt->st_temperature_critical.bg);
   hex_to_pixman(brightness_fg_color_hex, &rt->st_brightness.fg);
   hex_to_pixman(brightness_bg_color_hex, &rt->st_brightness.bg);
   hex_to_pixman(volume_fg_color_hex, &rt->st_volume.fg);
@@ -5968,6 +6267,36 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
   apply_css(&rt->st_clock_date, "clock", "date");
   apply_css(&rt->st_cpu, "cpu", NULL);
   apply_css(&rt->st_mem, "mem", NULL);
+  // Temperature has an intentional built-in color. Apply global "*" rules for
+  // layout properties, then restore the fallback colors unless the stylesheet
+  // explicitly overrides #temperature. Alert states similarly start from the
+  // built-in red and only apply explicit .warning / .critical declarations.
+  {
+    Style temp_inherited =
+        style_resolve(&g_style_sheet, "temperature", NULL);
+    Style temp_explicit =
+        style_resolve_module_only(&g_style_sheet, "temperature", NULL);
+    apply_css_resolved(&rt->st_temperature, temp_inherited);
+    hex_to_pixman(temperature_fg_color_hex, &rt->st_temperature.fg);
+    hex_to_pixman(temperature_bg_color_hex, &rt->st_temperature.bg);
+    rt->st_temperature.bg_gradient = false;
+    apply_css_resolved(&rt->st_temperature, temp_explicit);
+
+    rt->st_temperature_warning = rt->st_temperature;
+    rt->st_temperature_critical = rt->st_temperature;
+    hex_to_pixman(temperature_alert_bg_color_hex,
+                  &rt->st_temperature_warning.bg);
+    hex_to_pixman(temperature_alert_bg_color_hex,
+                  &rt->st_temperature_critical.bg);
+    rt->st_temperature_warning.bg_gradient = false;
+    rt->st_temperature_critical.bg_gradient = false;
+    apply_css_resolved(&rt->st_temperature_warning,
+                       style_resolve_state_only(&g_style_sheet, "temperature",
+                                                "warning"));
+    apply_css_resolved(&rt->st_temperature_critical,
+                       style_resolve_state_only(&g_style_sheet, "temperature",
+                                                "critical"));
+  }
   apply_css(&rt->st_brightness, "brightness", NULL);
   apply_css(&rt->st_volume, "volume", NULL);
   apply_css(&rt->st_keymode, "keymode", NULL);

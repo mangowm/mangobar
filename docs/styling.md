@@ -85,6 +85,13 @@ States can be combined: a connected wifi link matches both
 | `#network.wifi` | The active interface is wireless |
 | `#network.ethernet` | The active interface is wired |
 
+### Temperature states
+
+| State | Meaning |
+| --- | --- |
+| `#temperature.warning` | Temperature reached `warning-threshold` |
+| `#temperature.critical` | Temperature reached `critical-threshold` |
+
 ## Full example
 
 See the bundled [`style.css.example`](https://github.com/mangowm/mangobar/blob/main/style.css.example).

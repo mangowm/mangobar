@@ -15,8 +15,8 @@ The full user documentation lives in the **https://mangowm.github.io/docs/bar**:
 - [Configuration](https://mangowm.github.io/docs/bar/configuration) —
   bar options, module placement, `max-length`, scrolling, module actions
 - [Module pages](https://mangowm.github.io/docs/bar/tags) —
-  one page per module (tags, window, cpu, memory, brightness, volume, clock,
-  network, battery, tray, ...)
+  one page per module (tags, window, cpu, memory, temperature, brightness,
+  volume, clock, network, battery, tray, ...)
 - [Styling](https://mangowm.github.io/docs/bar/styling) —
   CSS subset, `@define-color`, gradients and `mix()`
 - [Custom modules](https://mangowm.github.io/docs/bar/modules/custom)

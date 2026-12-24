@@ -17,6 +17,7 @@
         "hideclients",
         "tray",
         "network",
+        "temperature",
         // "keymode",
         // "keyboardlayout",
         "cpu",
@@ -73,6 +74,13 @@
     "memory": {
         "format": " {}%",
         // "interval": 5  // seconds; omit to use the global "sys-interval"
+    },
+    "temperature": {
+        // "thermal-zone": 2,
+        // "hwmon-path": "/sys/class/hwmon/hwmon2/temp1_input",
+        "critical-threshold": 90,
+        "format": "{icon} {temperatureC}°C",
+        "icons": ["", "", ""]
     },
     "backlight": {
         "format": "{icon} {percent}%",

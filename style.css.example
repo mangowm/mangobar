@@ -2,11 +2,12 @@
  * mangobar style (only modules/properties this bar supports)
  *
  * Modules: bar / tags / layout / title / overview /
- *          clock / cpu / mem / brightness / volume /
+ *          clock / cpu / mem / temperature / brightness / volume /
  *          network / keymode / keyboardlayout / tray / custom-<name>
  * Tag states: tags.active / tags.occupied / tags.urgent / tags.empty
  * Network states: network.connected / network.disconnected /
  *                 network.wifi / network.ethernet
+ * Temperature states: temperature.warning / temperature.critical
  * Properties: color / background / padding / margin / border-radius /
  *             min-width / font-family / font-size / font-weight
  * ========================================================= */
@@ -96,6 +97,16 @@
 #mem {
     background-color: #83a598;
     color: #1b1a1a;
+}
+#temperature {
+    background-color: #89A875;
+    color: #1b1a1a;
+}
+#temperature.warning {
+    background-color: #fb4934;
+}
+#temperature.critical {
+    background-color: #fb4934;
 }
 #brightness {
     background-color: #d3869b;

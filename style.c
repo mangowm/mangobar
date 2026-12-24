@@ -976,6 +976,19 @@ Style style_resolve_module_only(const StyleSheet *ss, const char *module,
   return s;
 }
 
+Style style_resolve_state_only(const StyleSheet *ss, const char *module,
+                               const char *state) {
+  Style s = {0};
+  if (!state || !*state)
+    return s;
+  for (int i = 0; i < ss->rule_count; i++) {
+    const StyleRule *r = &ss->rules[i];
+    if (strcmp(r->module, module) == 0 && strcmp(r->state, state) == 0)
+      apply_rule(&s, r);
+  }
+  return s;
+}
+
 const char *style_font_string(const StyleSheet *ss, const char *fallback) {
   if (!ss->font_set || !ss->font_family[0])
     return fallback;
