@@ -202,6 +202,17 @@ static void hex_to_pixman(uint32_t hex, pixman_color_t *c) {
   c->alpha = (hex & 0xff) * 0x101;
 }
 
+// Convert a straight-alpha pixman_color_t into the premultiplied form
+// expected by pixman_image_fill_boxes() and Wayland ARGB8888 buffers.
+static pixman_color_t pixman_premultiply(const pixman_color_t *c) {
+  return (pixman_color_t){
+      .red = (uint16_t)(((uint32_t)c->red * c->alpha + 0x7FFFu) / 0xFFFFu),
+      .green = (uint16_t)(((uint32_t)c->green * c->alpha + 0x7FFFu) / 0xFFFFu),
+      .blue = (uint16_t)(((uint32_t)c->blue * c->alpha + 0x7FFFu) / 0xFFFFu),
+      .alpha = c->alpha,
+  };
+}
+
 static void pixman_color_to_doubles(const pixman_color_t *c, double *r,
                                     double *g, double *b, double *a) {
   *r = c->red / 65535.0;
@@ -975,6 +986,11 @@ static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
   uint32_t dy = y * scale;
   uint32_t dmax = max_x * scale;
   uint32_t dbuf = buf_h * scale;
+  int32_t y0 = g_rt ? g_rt->bar_top * (int32_t)scale : 0;
+  pixman_color_t fg_pre =
+      fg_color ? pixman_premultiply(fg_color) : (pixman_color_t){0};
+  pixman_color_t bg_pre =
+      bg_color ? pixman_premultiply(bg_color) : (pixman_color_t){0};
   // x is the glyph-box left; pen starts minus the first glyph's left bearing
   int32_t mn = 0;
   text_metrics_font(df, text, &mn, NULL);
@@ -1003,8 +1019,9 @@ static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
                                  gx, (int32_t)dy - g->y, g->width, g->height);
       } else {
         pixman_image_fill_boxes(
-            PIXMAN_OP_OVER, fg, fg_color, 1,
-            &(pixman_box32_t){.x1 = gx, .x2 = gx2, .y1 = 0, .y2 = (int32_t)dbuf});
+            PIXMAN_OP_OVER, fg, &fg_pre, 1,
+            &(pixman_box32_t){.x1 = gx, .x2 = gx2, .y1 = y0,
+                              .y2 = y0 + (int32_t)dbuf});
       }
       pixman_image_t *mask = pixman_image_create_solid_fill(
           &(pixman_color_t){0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF});
@@ -1014,8 +1031,9 @@ static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
     }
     if (bg && bg_color)
       pixman_image_fill_boxes(
-          PIXMAN_OP_OVER, bg, bg_color, 1,
-          &(pixman_box32_t){.x1 = gx, .x2 = gx2, .y1 = 0, .y2 = (int32_t)dbuf});
+          PIXMAN_OP_OVER, bg, &bg_pre, 1,
+          &(pixman_box32_t){.x1 = gx, .x2 = gx2, .y1 = y0,
+                            .y2 = y0 + (int32_t)dbuf});
     pen += g->advance.x;
   }
   return (uint32_t)(pen - mn);
@@ -1137,8 +1155,9 @@ static void paint_module(Bar *bar, const char *module, int tag,
         cairo_pattern_destroy(pat);
     } else {
       uint32_t s = g_draw_scale > 0 ? g_draw_scale : 1;
+      pixman_color_t bg_pre = pixman_premultiply(&st->bg);
       pixman_image_fill_boxes(
-          PIXMAN_OP_OVER, bg, &st->bg, 1,
+          PIXMAN_OP_OVER, bg, &bg_pre, 1,
           &(pixman_box32_t){.x1 = x1 * s, .x2 = x2 * s, .y1 = g_rt->bar_top * s,
                             .y2 = (g_rt->bar_top + buf_h) * s});
     }
@@ -2400,6 +2419,7 @@ static void draw_bar(Bar *bar) {
   bar->mid_key = mid_key;
   bar->paint_all = false;
 
+  pixman_color_t mid_pre = pixman_premultiply(mid_color);
   for (int r = 0; r < dmg.n; r++) {
     clear_box(bar->cache, dmg.x0[r], dmg.y0[r], dmg.x1[r], dmg.y1[r]);
     if (mid_valid) {
@@ -2408,7 +2428,7 @@ static void draw_bar(Bar *bar) {
       int x1 = mid_x1 < dmg.x1[r] ? mid_x1 : dmg.x1[r];
       int y1 = mid_y1 < dmg.y1[r] ? mid_y1 : dmg.y1[r];
       if (x1 > x0 && y1 > y0)
-        pixman_image_fill_boxes(PIXMAN_OP_SRC, bar->cache, mid_color, 1,
+        pixman_image_fill_boxes(PIXMAN_OP_SRC, bar->cache, &mid_pre, 1,
                                 &(pixman_box32_t){x0, y0, x1, y1});
     }
     for (int i = 0; i < next_n; i++)
