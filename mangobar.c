@@ -2269,14 +2269,15 @@ static void draw_bar(Bar *bar) {
       right_start = right_edge;
   }
 
-  // Middle background
-  bool mid_valid = right_start > left_end;
-  int mid_x0 = (int)(left_end * (uint32_t)scale);
-  int mid_x1 = (int)(right_start * (uint32_t)scale);
-  int mid_y0 = top * scale;
-  int mid_y1 = (top + (int)buf_h) * scale;
+  // Bar background (full width so modules with transparent backgrounds,
+  // margins, or rounded corners sit on the #bar backdrop)
   pixman_color_t *mid_color =
       bar->sel ? &g_rt->st_bar_sel.bg : &g_rt->st_bar.bg;
+  bool mid_valid = mid_color->alpha > 0 && right_edge > g_rt->bar_left;
+  int mid_x0 = (int)(g_rt->bar_left * (uint32_t)scale);
+  int mid_x1 = (int)(right_edge * (uint32_t)scale);
+  int mid_y0 = top * scale;
+  int mid_y1 = (top + (int)buf_h) * scale;
   uint64_t mid_key = hash_mix(
       hash_mix(hash_mix(((uint64_t)mid_color->red << 48) |
                             ((uint64_t)mid_color->green << 32) |
