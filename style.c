@@ -553,32 +553,65 @@ static void apply_decl(StyleSheet *ss, Style *st, const char *prop,
     st->margin_right_set = true;
   } else if (strcmp(prop, "font-family") == 0) {
     if (val[0]) {
-      // Take only the first family name, strip quotes and fallbacks
+      // Parse comma-separated family list, stripping quotes and whitespace.
+      char fams[MANGOBAR_MAX_FONT_FAMILIES][128];
+      int nfam = 0;
       const char *p = val;
-      while (*p && isspace((unsigned char)*p))
-        p++;
-      char fam[sizeof(ss->font_family)];
-      size_t n = 0;
-      bool quoted = false;
-      if (*p == '"' || *p == '\'') {
-        quoted = true;
-        p++;
-      }
-      while (*p && n + 1 < sizeof(fam)) {
-        if (quoted && (*p == '"' || *p == '\'')) {
+      while (*p && nfam < MANGOBAR_MAX_FONT_FAMILIES) {
+        while (*p && (isspace((unsigned char)*p) || *p == ','))
           p++;
+        if (!*p)
           break;
+        char fam[sizeof(fams[0])];
+        size_t n = 0;
+        if (*p == '"' || *p == '\'') {
+          char q = *p++;
+          while (*p && *p != q) {
+            if (n + 1 < sizeof(fam))
+              fam[n++] = *p;
+            p++;
+          }
+          if (*p == q)
+            p++;
+          while (*p && *p != ',')
+            p++;
+        } else {
+          while (*p && *p != ',') {
+            if (n + 1 < sizeof(fam))
+              fam[n++] = *p;
+            p++;
+          }
         }
-        if (!quoted && *p == ',')
-          break;
-        fam[n++] = *p++;
+        size_t start = 0;
+        while (start < n && isspace((unsigned char)fam[start]))
+          start++;
+        while (n > start && isspace((unsigned char)fam[n - 1]))
+          n--;
+        size_t len = n - start;
+        if (len > 0) {
+          memcpy(fams[nfam], fam + start, len);
+          fams[nfam][len] = '\0';
+          nfam++;
+        }
+        if (*p == ',')
+          p++;
       }
-      while (n > 0 && isspace((unsigned char)fam[n - 1]))
-        n--;
-      fam[n] = '\0';
-      if (fam[0]) {
-        strncpy(ss->font_family, fam, sizeof(ss->font_family) - 1);
-        ss->font_family[sizeof(ss->font_family) - 1] = '\0';
+      if (nfam > 0) {
+        ss->font_family_count = nfam;
+        size_t pos = 0;
+        for (int i = 0; i < nfam; i++) {
+          size_t flen = strlen(fams[i]);
+          memcpy(ss->font_families[i], fams[i], flen + 1);
+          if (i > 0 && pos + 2 < sizeof(ss->font_family)) {
+            ss->font_family[pos++] = ',';
+            ss->font_family[pos++] = ' ';
+          }
+          if (pos + flen >= sizeof(ss->font_family))
+            flen = sizeof(ss->font_family) - 1 - pos;
+          memcpy(ss->font_family + pos, fams[i], flen);
+          pos += flen;
+        }
+        ss->font_family[pos] = '\0';
         ss->font_set = true;
       }
     }
@@ -989,16 +1022,26 @@ Style style_resolve_state_only(const StyleSheet *ss, const char *module,
   return s;
 }
 
-const char *style_font_string(const StyleSheet *ss, const char *fallback) {
-  if (!ss->font_set || !ss->font_family[0])
-    return fallback;
-  static char buf[256];
+int style_font_specs(const StyleSheet *ss, int scale, char out[][256],
+                     int max_out) {
+  if (!ss->font_set || ss->font_family_count <= 0 || max_out <= 0)
+    return 0;
+  if (scale < 1)
+    scale = 1;
   const char *weight = ss->font_weight[0] ? ss->font_weight : "Regular";
-  int size = ss->font_size > 0 ? ss->font_size : 12;
-  // fcft format: family:style=weight:size=N
-  snprintf(buf, sizeof(buf), "%s:style=%s:size=%d", ss->font_family, weight,
-           size);
-  return buf;
+  int size = (ss->font_size > 0 ? ss->font_size : 12) * scale;
+  int n = ss->font_family_count < max_out ? ss->font_family_count : max_out;
+  for (int i = 0; i < n; i++)
+    snprintf(out[i], 256, "%s:style=%s:size=%d", ss->font_families[i], weight,
+             size);
+  return n;
+}
+
+const char *style_font_string(const StyleSheet *ss, const char *fallback) {
+  static char specs[1][256];
+  if (style_font_specs(ss, 1, specs, 1) == 0)
+    return fallback;
+  return specs[0];
 }
 
 int style_find_default_path(char *out, size_t outsz) {
