@@ -908,6 +908,30 @@ static int allocate_shm_file(size_t size) {
 }
 
 // ========== Text drawing ==========
+static bool is_pua_icon(uint32_t cp) {
+  // Exclude Powerline separators/symbols (U+E0A0..U+E0D7) so seamless
+  // powerline transitions keep their font-authored advance.
+  if (cp >= 0xE0A0u && cp <= 0xE0D7u)
+    return false;
+  return (cp >= 0xE000u && cp <= 0xF8FFu) ||
+         (cp >= 0xF0000u && cp <= 0xFFFFDu) ||
+         (cp >= 0x100000u && cp <= 0x10FFFDu);
+}
+
+// Monospace Nerd Fonts often give wide Private Use Area icon glyphs a single-cell
+// advance.x narrower than their rendered bitmap, causing icons to overlap
+// following text (especially next to proportional spaces). Clamp advance up to
+// the glyph's right ink edge for PUA icons.
+static int32_t glyph_advance_px(uint32_t cp, const struct fcft_glyph *g) {
+  int32_t adv = g->advance.x;
+  if (is_pua_icon(cp)) {
+    int32_t right = g->x + (int32_t)g->width;
+    if (right > adv)
+      adv = right;
+  }
+  return adv;
+}
+
 // Measure rendered text width and bounds (incl. glyph bearings) in px
 static uint32_t text_metrics_font(const struct fcft_font *f, const char *text,
                                   int32_t *min_x, int32_t *max_x) {
@@ -932,7 +956,7 @@ static uint32_t text_metrics_font(const struct fcft_font *f, const char *text,
     int32_t gx2 = gx + g->width;
     if (gx2 > mx)
       mx = gx2;
-    pen += g->advance.x;
+    pen += glyph_advance_px(codepoint, g);
     last_cp = codepoint;
   }
   if (min_x)
@@ -1034,7 +1058,7 @@ static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
           PIXMAN_OP_OVER, bg, &bg_pre, 1,
           &(pixman_box32_t){.x1 = gx, .x2 = gx2, .y1 = y0,
                             .y2 = y0 + (int32_t)dbuf});
-    pen += g->advance.x;
+    pen += glyph_advance_px(codepoint, g);
   }
   return (uint32_t)(pen - mn);
 }
