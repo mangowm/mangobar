@@ -137,6 +137,7 @@ typedef struct {
   char title_format[128];
   char cpu_format[64];
   char mem_format[64];
+  char memory_unit[8];
   MangoTemperatureCfg temperature;
   char clock_time_format[128];
   char clock_date_format[128];

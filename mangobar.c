@@ -357,6 +357,159 @@ static void format_int(const char *fmt, int value, const char *icon, char *out,
   format_value(fmt, tmp, icon, out, outsz);
 }
 
+static void format_memory_value(double value, char *out, size_t outsz) {
+  snprintf(out, outsz, "%.2f", value);
+  char *end = out + strlen(out);
+  while (end > out && end[-1] == '0')
+    end--;
+  if (end > out && end[-1] == '.')
+    end--;
+  *end = '\0';
+}
+
+static bool memory_value_spec_valid(const char *spec, size_t len) {
+  if (len > 16)
+    return false;
+  size_t i = 0;
+  int digits = 0;
+  while (i < len && strchr("+-# 0", spec[i]))
+    i++;
+  while (i < len && isdigit((unsigned char)spec[i])) {
+    if (++digits > 3)
+      return false;
+    i++;
+  }
+  if (i < len && spec[i] == '.') {
+    i++;
+    digits = 0;
+    while (i < len && isdigit((unsigned char)spec[i])) {
+      if (++digits > 3)
+        return false;
+      i++;
+    }
+    if (digits == 0)
+      return false;
+  }
+  return i + 1 == len && i < len && strchr("fFeEgG", spec[i]);
+}
+
+static void format_memory_value_spec(const char *spec, size_t spec_len,
+                                     double value, char *out, size_t outsz) {
+  if (spec_len == 0) {
+    format_memory_value(value, out, outsz);
+    return;
+  }
+  char printf_spec[40];
+  printf_spec[0] = '%';
+  memcpy(printf_spec + 1, spec, spec_len);
+  printf_spec[spec_len + 1] = '\0';
+  snprintf(out, outsz, printf_spec, value);
+}
+
+static double memory_unit_divisor(const char *unit) {
+  if (strcmp(unit, "B") == 0)
+    return 1.0;
+  if (strcmp(unit, "kB") == 0)
+    return 1000.0;
+  if (strcmp(unit, "kiB") == 0)
+    return 1024.0;
+  if (strcmp(unit, "MB") == 0)
+    return 1000000.0;
+  if (strcmp(unit, "MiB") == 0)
+    return 1024.0 * 1024.0;
+  if (strcmp(unit, "GB") == 0)
+    return 1000000000.0;
+  if (strcmp(unit, "GiB") == 0)
+    return 1024.0 * 1024.0 * 1024.0;
+  if (strcmp(unit, "TB") == 0)
+    return 1000000000000.0;
+  if (strcmp(unit, "TiB") == 0)
+    return 1024.0 * 1024.0 * 1024.0 * 1024.0;
+  return 1024.0 * 1024.0 * 1024.0;
+}
+
+static void format_memory(const char *fmt, int percent, uint64_t used_bytes,
+                          uint64_t total_bytes, uint64_t avail_bytes,
+                          const char *unit, char *out, size_t outsz) {
+  if (!out || outsz == 0)
+    return;
+  double divisor = memory_unit_divisor(unit);
+  size_t o = 0;
+  const char *p = fmt ? fmt : "";
+  while (*p && o + 1 < outsz) {
+    if (*p != '{') {
+      out[o++] = *p++;
+      continue;
+    }
+
+    const char *start = p + 1;
+    const char *end = strchr(start, '}');
+    if (!end) {
+      out[o++] = *p++;
+      continue;
+    }
+    size_t key_len = strcspn(start, ":}");
+    const char *spec = NULL;
+    size_t spec_len = 0;
+    if (start + key_len < end && start[key_len] == ':') {
+      spec = start + key_len + 1;
+      spec_len = (size_t)(end - spec);
+    }
+
+    char value[128];
+    const char *replacement = value;
+    bool matched = true;
+    bool percent_placeholder =
+        key_len == 0 ||
+        (key_len == 7 && strncmp(start, "percent", key_len) == 0) ||
+        (key_len == 5 && strncmp(start, "usage", key_len) == 0) ||
+        (key_len == 4 && strncmp(start, "load", key_len) == 0) ||
+        (key_len == 6 && strncmp(start, "volume", key_len) == 0) ||
+        (key_len == 5 && strncmp(start, "title", key_len) == 0) ||
+        (key_len == 6 && strncmp(start, "layout", key_len) == 0) ||
+        (key_len == 6 && strncmp(start, "ifname", key_len) == 0);
+    if (percent_placeholder && spec_len == 0) {
+      snprintf(value, sizeof(value), "%d", percent);
+    } else if (key_len == 4 && strncmp(start, "icon", key_len) == 0 &&
+               spec_len == 0) {
+      replacement = "";
+    } else {
+      double value_bytes = 0;
+      if (key_len == 4 && strncmp(start, "used", 4) == 0)
+        value_bytes = (double)used_bytes;
+      else if (key_len == 5 && strncmp(start, "total", 5) == 0)
+        value_bytes = (double)total_bytes;
+      else if (key_len == 5 && strncmp(start, "avail", 5) == 0)
+        value_bytes = (double)avail_bytes;
+      else
+        matched = false;
+      if (matched)
+        value_bytes /= divisor;
+      if (matched && spec &&
+          !memory_value_spec_valid(spec, spec_len))
+        matched = false;
+      if (matched)
+        format_memory_value_spec(spec ? spec : "", spec_len, value_bytes,
+                                 value, sizeof(value));
+    }
+
+    if (!matched) {
+      out[o++] = *p++;
+      continue;
+    }
+    size_t value_len = strlen(replacement);
+    if (value_len == 0)
+      while (o > 0 && out[o - 1] == ' ')
+        o--;
+    if (value_len > outsz - 1 - o)
+      value_len = outsz - 1 - o;
+    memcpy(out + o, replacement, value_len);
+    o += value_len;
+    p = end + 1;
+  }
+  out[o] = '\0';
+}
+
 static void format_temperature(const char *fmt, int celsius, int fahrenheit,
                                int kelvin, const char *icon, char *out,
                                size_t outsz) {
@@ -623,6 +776,7 @@ typedef struct Bar {
   char keymode[32];
   KeyboardLayoutInfo kb_layout;
   int cpu_pct, mem_pct;
+  uint64_t mem_used_bytes, mem_total_bytes, mem_avail_bytes;
   double cpu_load;
   int hideclients;
   int hover_tag; // hovered tag index, -1 = none
@@ -1510,8 +1664,9 @@ static int append_module_entries(Bar *bar, int id, ModuleEntry *ents, int max,
     break;
   case M_MEM:
     dst = texts[(*text_n)++];
-    format_int(module_fmt("mem", g_cfg.mem_format, bar), bar->mem_pct, "", dst,
-               256);
+    format_memory(module_fmt("mem", g_cfg.mem_format, bar), bar->mem_pct,
+                  bar->mem_used_bytes, bar->mem_total_bytes,
+                  bar->mem_avail_bytes, g_cfg.memory_unit, dst, 256);
     ents[n++] = (ModuleEntry){.text = dst, .st = &g_rt->st_mem, .module = "mem",
                               .tag = -1};
     break;
@@ -5608,18 +5763,26 @@ static void update_cpu(void) {
 static void update_mem(void) {
   FILE *f = fopen("/proc/meminfo", "r");
   if (f) {
-    long total = 0, avail = 0;
+    unsigned long long total = 0, avail = 0;
     char line[128];
     while (fgets(line, sizeof(line), f)) {
       if (strncmp(line, "MemTotal:", 9) == 0)
-        sscanf(line + 9, "%ld", &total);
+        sscanf(line + 9, "%llu", &total);
       else if (strncmp(line, "MemAvailable:", 13) == 0)
-        sscanf(line + 13, "%ld", &avail);
+        sscanf(line + 13, "%llu", &avail);
     }
     fclose(f);
-    int pct = total ? (int)(100 - (avail * 100 / total)) : 0;
+    if (avail > total)
+      avail = total;
+    unsigned long long used = total - avail;
+    int pct = total ? 100 - (int)(avail * 100ULL / total) : 0;
     Bar *b;
-    wl_list_for_each(b, &bar_list, link) b->mem_pct = pct;
+    wl_list_for_each(b, &bar_list, link) {
+      b->mem_pct = pct;
+      b->mem_used_bytes = used * 1024ULL;
+      b->mem_total_bytes = total * 1024ULL;
+      b->mem_avail_bytes = avail * 1024ULL;
+    }
   }
 }
 

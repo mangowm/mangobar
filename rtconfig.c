@@ -615,6 +615,19 @@ static void parse_module_configs(cJSON *root) {
   m = cJSON_GetObjectItemCaseSensitive(root, "memory");
   if (cJSON_IsObject(m)) {
     cfg_str(m, "format", parse_target->mem_format, sizeof(parse_target->mem_format));
+    cfg_str(m, "unit", parse_target->memory_unit,
+            sizeof(parse_target->memory_unit));
+    if (strcmp(parse_target->memory_unit, "B") != 0 &&
+        strcmp(parse_target->memory_unit, "kB") != 0 &&
+        strcmp(parse_target->memory_unit, "kiB") != 0 &&
+        strcmp(parse_target->memory_unit, "MB") != 0 &&
+        strcmp(parse_target->memory_unit, "MiB") != 0 &&
+        strcmp(parse_target->memory_unit, "GB") != 0 &&
+        strcmp(parse_target->memory_unit, "GiB") != 0 &&
+        strcmp(parse_target->memory_unit, "TB") != 0 &&
+        strcmp(parse_target->memory_unit, "TiB") != 0)
+      snprintf(parse_target->memory_unit,
+               sizeof(parse_target->memory_unit), "%s", "GiB");
     parse_target->mem_interval = cfg_int(m, "interval", parse_target->mem_interval);
     cfg_alt(m, "mem");
     set_action("mem", cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m, "on-click")),
@@ -843,6 +856,7 @@ static void defaults_into(MangoConfig *cfg) {
   snprintf(cfg->title_format, sizeof(cfg->title_format), "%s", "{}");
   snprintf(cfg->cpu_format, sizeof(cfg->cpu_format), "%s", "CPU:{}%");
   snprintf(cfg->mem_format, sizeof(cfg->mem_format), "%s", "MEM:{}%");
+  snprintf(cfg->memory_unit, sizeof(cfg->memory_unit), "%s", "GiB");
   MangoTemperatureCfg *tc = &cfg->temperature;
   tc->thermal_zone = -1;
   tc->interval = 0;
