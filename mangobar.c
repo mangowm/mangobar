@@ -271,7 +271,8 @@ typedef struct {
   ModuleStyle st_keymode, st_keyboardlayout;
   ModuleStyle st_custom[MANGOBAR_MAX_CUSTOM];
   ModuleStyle st_overview, st_separator, st_tray, st_bar, st_bar_sel;
-  int bar_top;
+  int bar_top;         // y offset of the bar body inside the layer surface
+  int bar_edge_margin; // transparent margin between bar body and screen edge
   uint32_t bar_h;
   uint32_t bar_left, bar_right;
   char brightness_dev[64];
@@ -2609,24 +2610,26 @@ static void bar_create_surface(Bar *bar) {
   const MangoConfig *cfg = &bar->profile->config;
   ProfileRuntime *rt = bar->rt;
   int bscale = cfg->buffer_scale > 0 ? cfg->buffer_scale : 1;
+  uint32_t surface_h = rt->bar_h + (uint32_t)rt->bar_edge_margin;
   // The compositor may have reported wl_output.scale before the xdg-output
   // name arrived; keep that factor instead of starting over from 1.
   bar->scale = bar->wl_scale * bscale;
   bar->tag_count = cfg->tag_count;
-  bar->height = (rt->bar_h + rt->bar_top) * (uint32_t)bar->scale;
+  bar->height = surface_h * (uint32_t)bar->scale;
   bar->wl_surface = wl_compositor_create_surface(compositor);
   bar->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
       layer_shell, bar->wl_surface, bar->wl_output, cfg->layer, "mangobar");
   zwlr_layer_surface_v1_add_listener(bar->layer_surface,
                                      &layer_surface_listener, bar);
-  zwlr_layer_surface_v1_set_size(bar->layer_surface, 0,
-                                 rt->bar_h + rt->bar_top);
+  zwlr_layer_surface_v1_set_size(bar->layer_surface, 0, surface_h);
+  uint32_t vertical_anchor =
+      cfg->position == 1 ? ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
+                         : ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP;
   zwlr_layer_surface_v1_set_anchor(bar->layer_surface,
-                                   ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+                                   vertical_anchor |
                                        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
                                        ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-  zwlr_layer_surface_v1_set_exclusive_zone(bar->layer_surface,
-                                           rt->bar_h + rt->bar_top);
+  zwlr_layer_surface_v1_set_exclusive_zone(bar->layer_surface, surface_h);
   wl_surface_commit(bar->wl_surface);
   bar->active = true;
 }
@@ -3893,7 +3896,7 @@ static int pango_font_height(void) {
 }
 
 static struct xdg_positioner *menu_positioner(int x, int y, uint32_t w,
-                                               uint32_t h) {
+                                               uint32_t h, bool expand_up) {
   if (!xdg_wm_base)
     return NULL;
   struct xdg_positioner *positioner =
@@ -3903,7 +3906,9 @@ static struct xdg_positioner *menu_positioner(int x, int y, uint32_t w,
   xdg_positioner_set_size(positioner, (int32_t)w, (int32_t)h);
   xdg_positioner_set_anchor_rect(positioner, x, y, 1, 1);
   xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
-  xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+  xdg_positioner_set_gravity(
+      positioner, expand_up ? XDG_POSITIONER_GRAVITY_TOP_RIGHT
+                            : XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
   xdg_positioner_set_constraint_adjustment(
       positioner, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_NONE);
   return positioner;
@@ -3914,8 +3919,15 @@ static bool popup_create(void) {
       !popup.parent_bar->layer_surface || !seat || !xdg_wm_base)
     return false;
 
+  bool expand_up = popup.parent_bar->profile &&
+                   popup.parent_bar->profile->config.position == 1;
+  int anchor_y =
+      expand_up ? 0
+                : (popup.parent_bar->logical_h > 0
+                       ? (int)popup.parent_bar->logical_h - 1
+                       : 0);
   struct xdg_positioner *positioner = menu_positioner(
-      popup.margin_left, popup.margin_top, popup.width, popup.height);
+      popup.margin_left, anchor_y, popup.width, popup.height, expand_up);
   if (!positioner)
     return false;
 
@@ -3971,10 +3983,15 @@ static void menu_layout_cb(void *data) {
   int rows = vis + (menu_in_submenu(popup.menu) ? 1 : 0);
   uint32_t h = (uint32_t)rows * item_h + MENU_PAD_V * 2;
 
-  // Menu hugs below the systray (no overlap), right-aligned to the click
+  // Menu hugs the bar (no overlap), right-aligned to the click.
   int ml = popup.lx - (int)w;
-  // Position below the systray with the desired gap.
-  int mt = 10;
+  bool opens_up = popup.parent_bar && popup.parent_bar->profile &&
+                  popup.parent_bar->profile->config.position == 1;
+  int mt = opens_up
+               ? (popup.out_h > 0
+                      ? popup.out_h - popup.bar_h - (int)h
+                      : 0)
+               : popup.bar_h;
   if (mt < 0)
     mt = 0;
   if (ml < 0)
@@ -4263,7 +4280,7 @@ static void submenu_open(MenuSubmenu *parent, const MangobarMenuNode *node) {
   }
 
   struct xdg_positioner *positioner =
-      menu_positioner(ml - parent_left, mt - parent_top, w, h);
+      menu_positioner(ml - parent_left, mt - parent_top, w, h, false);
   if (!positioner)
     return;
 
@@ -6405,9 +6422,21 @@ static void init_profile_styles(ProfileRuntime *rt, MangoConfigProfile *profile)
     apply_css(&rt->st_custom[i], sel, NULL);
   }
 
-  // Top margin comes from the #bar CSS margin.
+  // The #bar margin on the screen-facing side pads the layer surface. For a
+  // top bar, the same margin also offsets drawing so the gap stays above it.
   Style bar_s = style_resolve(&g_style_sheet, "bar", "");
-  rt->bar_top = bar_s.margin_top_set ? bar_s.margin_top : 0;
+  if (profile->config.position == 1) {
+    rt->bar_top = 0;
+    rt->bar_edge_margin =
+        bar_s.margin_bottom_set && bar_s.margin_bottom > 0
+            ? bar_s.margin_bottom
+            : 0;
+  } else {
+    rt->bar_top = bar_s.margin_top_set && bar_s.margin_top > 0
+                      ? bar_s.margin_top
+                      : 0;
+    rt->bar_edge_margin = rt->bar_top;
+  }
   rt->bar_left = bar_s.margin_left_set ? (uint32_t)bar_s.margin_left : 0;
   rt->bar_right = bar_s.margin_right_set ? (uint32_t)bar_s.margin_right : 0;
   rt->bar_h = (uint32_t)profile->config.bar_height;

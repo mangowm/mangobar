@@ -12,7 +12,7 @@ description: Style mangobar modules using its supported CSS subset.
 | `color` | Foreground color |
 | `background` / `background-color` | Background (solid color or `linear-gradient`) |
 | `padding` / `padding-left` / `padding-right` | Inner spacing |
-| `margin` / `margin-top` / `margin-left` / `margin-right` | Outer spacing |
+| `margin` / `margin-top` / `margin-bottom` / `margin-left` / `margin-right` | Outer spacing |
 | `border-radius` | Corner radius (`-1` = pill, `0` = square) |
 | `min-width` | Minimum module width |
 | `font-family` / `font-size` / `font-weight` | Font settings (global only) |

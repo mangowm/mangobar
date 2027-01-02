@@ -18,6 +18,7 @@ profile syntax and examples.
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `height` | int | `30` | Bar height in logical pixels |
+| `position` | string | `top` | Screen edge: `top` or `bottom` |
 | `layer` | string | `top` | Layer: `top`, `overlay` or `bottom` |
 | `buffer-scale` | int | `1` | HiDPI multiplier on top of the output's Wayland scale; leave `1` to follow the display scale automatically |
 | `css` / `style` | string | — | Path to the CSS style file (overrides the default location) |
@@ -27,6 +28,12 @@ profile syntax and examples.
 | `modules-left` | array | — | Modules anchored to the left edge |
 | `modules-center` | array | — | Modules forced to the true screen center |
 | `modules-right` | array | — | Modules anchored to the right edge |
+
+```jsonc
+{
+    "position": "bottom"
+}
+```
 
 ### Module placement
 

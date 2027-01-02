@@ -108,6 +108,7 @@ typedef struct {
   int buffer_scale;
   int radius_default;
   int layer;
+  int position; // 0 = top, 1 = bottom
   int max_title_len;
   int sys_interval;
   int cpu_interval; // seconds; 0 = use sys_interval
