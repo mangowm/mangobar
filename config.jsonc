@@ -55,7 +55,7 @@
         // Placeholders: {ifname}/{} interface, {ipaddr}/{ip} IPv4 address,
         // {ssid}/{essid}, {signal} icon, {strength}/{signal-percent} percent,
         // {status}, {type}, {icon}, {down}/{up} (speed in format-alt)
-        "format": "{icon} {ifname}",
+        "format": "{icon}{ifname}",
         "format-wifi": "{signal} {ssid}",
         "format-disconnected": "{icon}",
         "icon-wifi": "󰖩",
@@ -66,38 +66,38 @@
         // "interval": 1  // seconds; omit to use the global "sys-interval"
     },
     "hideclients": {
-        "format": " {}"
+        "format": "{}"
     },
     "cpu": {
-        "format": " {load}%",
+        "format": "{load}%",
         // "interval": 1  // seconds; omit to use the global "sys-interval"
     },
     "memory": {
-        "format": " {}%",
+        "format": "{}%",
         // "interval": 5  // seconds; omit to use the global "sys-interval"
     },
     "temperature": {
         // "thermal-zone": 2,
         // "hwmon-path": "/sys/class/hwmon/hwmon2/temp1_input",
         "critical-threshold": 90,
-        "format": "{icon} {temperatureC}°C",
+        "format": "{icon}{temperatureC}°C",
         "icons": ["", "", ""]
     },
     "backlight": {
-        "format": "{icon} {percent}%",
+        "format": "{icon}{percent}%",
         "icons": ["󰃚", "󰃛", "󰃜", "󰃝", "󰃞", "󰃟"],
         "scroll-step": 2
     },
     "pulseaudio": {
-        "format": "{icon} {volume}% {bt}",
-        "format-muted": "󰝟 {volume}% {bt}",
+        "format": "{icon}{volume}% {bt}",
+        "format-muted": "󰝟{volume}% {bt}",
         "icons": ["󰝟", "󰕿", "󰕾"],
         // "icon-bluetooth": "󰂯",
         "scroll-step": 5,
         "max-volume": 150
     },
     "battery": {
-        "format": "{icon} {percent}% {ac}",
+        "format": "{icon}{percent}% {ac}",
         "icons": ["󰂎", "󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"],
         // "icon-charging": "󰂄",
         // "icon-full": "󰁹",
@@ -105,10 +105,10 @@
         // "hide-on-ac": true
     },
     "clock#date": {
-        "format": " {:L%b%d·%A}"
+        "format": "{:L%b%d·%A}"
     },
     "clock#time": {
-        "format": " {:L%H:%M}"
+        "format": "{:L%H:%M}"
     },
     "tray": {
         "icon-size": 25,
