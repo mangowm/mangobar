@@ -681,7 +681,9 @@ static struct wl_list bar_list;
 static struct fcft_font *font;
 static struct fcft_font *g_draw_font; // scale-adjusted font for drawing
 static uint32_t g_draw_scale = 1;
-static char g_font_base[256]; // effective font string used for scaling
+static char g_font_base[256]; // fallback config font string used for scaling
+static bool g_font_from_css;  // true when loaded from CSS font-family list
+static struct fcft_font *g_font_scale_cache[8];
 static bool running = true;
 
 static struct wl_seat *seat;
@@ -970,31 +972,51 @@ static uint32_t text_metrics(const char *text, int32_t *min_x, int32_t *max_x) {
   return text_metrics_font(font, text, min_x, max_x);
 }
 
+static struct fcft_font *load_css_font(int scale) {
+  char specs[MANGOBAR_MAX_FONT_FAMILIES][256];
+  int n = style_font_specs(&g_style_sheet, scale, specs,
+                           MANGOBAR_MAX_FONT_FAMILIES);
+  if (n <= 0)
+    return NULL;
+  const char *ptrs[MANGOBAR_MAX_FONT_FAMILIES];
+  for (int i = 0; i < n; i++)
+    ptrs[i] = specs[i];
+  return fcft_from_name((size_t)n, ptrs, NULL);
+}
+
 // Create or fetch a font sized for `scale` (HiDPI rendering).
 static struct fcft_font *font_for_scale(int scale) {
-  static struct fcft_font *cache[8];
-  static int cached_scale[8];
-  if (scale < 1)
-    scale = 1;
+  if (scale <= 1)
+    return font;
   if (scale > 7)
     scale = 7;
-  if (cache[scale] && cached_scale[scale] == scale)
-    return cache[scale];
-  const char *sp = strstr(g_font_base, ":size=");
-  if (!sp || !g_font_base[0]) {
-    cache[scale] = font;
-    cached_scale[scale] = scale;
-    return font;
+  if (g_font_scale_cache[scale])
+    return g_font_scale_cache[scale];
+  struct fcft_font *f = NULL;
+  if (g_font_from_css) {
+    f = load_css_font(scale);
+  } else {
+    const char *sp = strstr(g_font_base, ":size=");
+    if (sp && g_font_base[0]) {
+      int logical = atoi(sp + 6);
+      if (logical > 0) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "%.*s:size=%d", (int)(sp - g_font_base),
+                 g_font_base, logical * scale);
+        f = fcft_from_name(1, (const char *[]){buf}, NULL);
+      }
+    }
   }
-  int logical = atoi(sp + 6);
-  int px = logical > 0 ? logical * scale : 0;
-  char buf[256];
-  snprintf(buf, sizeof(buf), "%.*s:size=%d", (int)(sp - g_font_base),
-           g_font_base, px);
-  struct fcft_font *f = fcft_from_name(1, (const char *[]){buf}, NULL);
-  cache[scale] = f ? f : font;
-  cached_scale[scale] = scale;
-  return cache[scale];
+  g_font_scale_cache[scale] = f ? f : font;
+  return g_font_scale_cache[scale];
+}
+
+static void font_scale_cache_destroy(void) {
+  for (int i = 0; i < 8; i++) {
+    if (g_font_scale_cache[i] && g_font_scale_cache[i] != font)
+      fcft_destroy(g_font_scale_cache[i]);
+    g_font_scale_cache[i] = NULL;
+  }
 }
 
 static uint32_t draw_text(const char *text, uint32_t x, uint32_t y,
@@ -6490,11 +6512,12 @@ int main(int argc, char **argv) {
 
   // The font is shared across outputs; fall back to the first profile's font.
   fcft_init(FCFT_LOG_COLORIZE_AUTO, 0, FCFT_LOG_CLASS_ERROR);
-  snprintf(g_font_base, sizeof(g_font_base), "%s",
-           style_font_string(&g_style_sheet, base->font));
-  font = fcft_from_name(1, (const char *[]){g_font_base}, NULL);
-  if (!font) {
-    // Fall back to the config font if the CSS font fails
+  font = load_css_font(1);
+  if (font) {
+    g_font_from_css = true;
+  } else {
+    // Fall back to the config font when CSS sets no font or fails to load.
+    g_font_from_css = false;
     snprintf(g_font_base, sizeof(g_font_base), "%s", base->font);
     font = fcft_from_name(1, (const char *[]){g_font_base}, NULL);
   }
@@ -6578,6 +6601,7 @@ int main(int argc, char **argv) {
     udev_monitor_unref(g_udev_mon);
   if (g_udev)
     udev_unref(g_udev);
+  font_scale_cache_destroy();
   fcft_destroy(font);
   fcft_fini();
   wl_display_disconnect(display);

@@ -8,6 +8,7 @@
 #define MANGOBAR_MAX_STYLE_RULES 128
 #define MANGOBAR_MAX_SELECTORS 16
 #define MANGOBAR_MAX_VARS 64
+#define MANGOBAR_MAX_FONT_FAMILIES 8
 
 // Single style declaration block
 typedef struct {
@@ -47,7 +48,9 @@ typedef struct {
     StyleRule rules[MANGOBAR_MAX_STYLE_RULES];
     int rule_count;
     // Global font settings (last font-* wins)
-    char font_family[128];
+    char font_family[256]; // comma-separated families (also used by Pango menus)
+    char font_families[MANGOBAR_MAX_FONT_FAMILIES][128];
+    int font_family_count;
     int font_size; // 0 = unset
     char font_weight[32]; // empty = unset
     bool font_set;
@@ -88,6 +91,12 @@ Style style_resolve_state_only(const StyleSheet *ss, const char *module,
 
 // Overlay `over` on top of `base`: fields set in `over` replace base values.
 Style style_overlay(const Style *base, const Style *over);
+
+// Build fcft font spec strings from CSS font settings (one per fallback family).
+// `scale` multiplies the configured font size (clamped to >= 1).
+// Returns the number of entries written to `out` (0 when CSS sets no font).
+int style_font_specs(const StyleSheet *ss, int scale, char out[][256],
+                     int max_out);
 
 // Build an fcft font string from CSS font settings.
 // Returns fallback when no font is set. Static buffer.
